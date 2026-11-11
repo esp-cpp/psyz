@@ -346,11 +346,58 @@ typedef struct {
  * fragment covering the archive); the cache is the one thing that must be
  * internal, so it is taken from the internal heap on first use */
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
+#include "soc/soc_caps.h"
 static u16 (*clut_cache_c[2])[256];
 #define clut_cache clut_cache_c[soft_core()]
+/* The internal heap also covers the P4's LP SRAM, which is much slower to
+ * read than the main SRAM or the TCM. Which one an allocation gets depends on
+ * what else is allocated, so a few KB less free RAM (the USB drive's buffers)
+ * once put a cache there and made sprites four times slower. Keep only a
+ * block in the main SRAM or the TCM: hold each other one while asking again,
+ * so the allocator moves on, then hand them all back. And take them before
+ * the game starts (Draw_ClutCacheInit()): by its first textured primitive the
+ * main SRAM may have no 4 KB left. */
+static inline bool clut_cache_fast(const void* p) {
+#if SOC_MEM_SPM_SUPPORTED
+    if (esp_ptr_in_spm(p)) {
+        return true;
+    }
+#endif
+    return esp_ptr_in_dram(p);
+}
+static void* clut_cache_alloc(size_t bytes) {
+    void* rejects[32]; /* the P4's LP SRAM alone holds 7 of the 4 KB caches */
+    int n = 0;
+    void* p;
+    while ((p = heap_caps_malloc(bytes, SOFT_CLUT_CACHE_CAPS)) && !clut_cache_fast(p) && n < 32) {
+        rejects[n++] = p;
+    }
+    if (p && !clut_cache_fast(p)) {
+        heap_caps_free(p);
+        p = NULL;
+    }
+    while (n > 0) {
+        heap_caps_free(rejects[--n]);
+    }
+    return p;
+}
+static u8 clut_cache_tried_c[2]; /* do not ask the heap again on every primitive */
+void Draw_ClutCacheInit(void) {
+    for (int c = 0; c < 2; c++) {
+        if (!clut_cache_c[c]) {
+            clut_cache_c[c] = clut_cache_alloc(8 * 256 * sizeof(u16));
+        }
+        clut_cache_tried_c[c] = 1;
+    }
+    if (!clut_cache_c[0] || !clut_cache_c[1]) {
+        printf("[soft] no fast internal RAM for the CLUT caches: palettes come from PSRAM\n");
+    }
+}
 #else
 static u16 clut_cache_storage[8][256];
 #define clut_cache clut_cache_storage
+void Draw_ClutCacheInit(void) {}
 #endif
 static u16 clut_cache_key_c[2][8] = {{0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF},
                                      {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}};
@@ -410,7 +457,10 @@ void Draw_FlushCaches(void) {
 static inline const u16* clut_cached(u16 id, const u16* src, int n) {
 #ifdef ESP_PLATFORM
     if (!clut_cache) {
-        clut_cache = heap_caps_malloc(8 * 256 * sizeof(u16), SOFT_CLUT_CACHE_CAPS);
+        if (!clut_cache_tried_c[soft_core()]) {
+            clut_cache_tried_c[soft_core()] = 1;
+            clut_cache = clut_cache_alloc(8 * 256 * sizeof(u16));
+        }
         if (!clut_cache) {
             return src;
         }
@@ -429,6 +479,7 @@ static inline const u16* clut_cached(u16 id, const u16* src, int n) {
 }
 #else
 #define clut_cache_flush()
+void Draw_ClutCacheInit(void) {}
 #endif
 
 // ---- pixel write -----------------------------------------------------------
