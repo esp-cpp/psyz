@@ -1067,6 +1067,17 @@ static void seg_band(int b) {
     const int rows = 1 << BAND_SHIFT;
     seg_run(1u << b, b * rows, b * rows + rows - 1);
 }
+/* seg_list[lo..hi) in one pass: a triangle crossing their bands is set up
+ * once, not once per band (the bands between are empty or in the list) */
+static void seg_bands(int lo, int hi) {
+    const int rows = 1 << BAND_SHIFT;
+    uint32_t bits = 0;
+    for (int i = lo; i < hi; i++) bits |= 1u << seg_list[i];
+    seg_run(bits, seg_list[lo] * rows, seg_list[hi - 1] * rows + rows - 1);
+}
+/* the helper's share of a segment's bands lately, in 1/256ths: the lead
+ * takes what the helper has not been taking as one run first */
+static uint32_t helper_share = 64;
 
 /* Draws the segment (with the helper, when it is worth it) and empties it.
  * Afterwards the lead's rasterizer state is the stream's, over all rows. */
@@ -1084,16 +1095,31 @@ static void seg_flush(void) {
         seg_gen = (seg_gen + 1) & 0xFFFF;
         __atomic_store_n(&seg_claim, (seg_gen << 16) | ((uint32_t)nb << 8), __ATOMIC_RELEASE);
         xTaskNotifyGive(raster_task0);
+        /* The first claim is a run of the bands the helper is not expected
+         * to take (its recent share), less one it may take if it is free:
+         * while the game keeps core 0 busy the lead draws in about two
+         * passes instead of one per band. Then a band at a time, the helper
+         * taking from the back. */
         uint32_t mine = 0;
+        int first = 1;
         for (;;) {
             uint32_t s = __atomic_load_n(&seg_claim, __ATOMIC_ACQUIRE);
             const uint32_t lo = s & 0xFF, hi = (s >> 8) & 0xFF;
             if (lo >= hi) break;
-            if (!__atomic_compare_exchange_n(&seg_claim, &s, s + 1, 0, __ATOMIC_ACQ_REL,
+            uint32_t k = 1;
+            if (first) {
+                k = (hi - lo) * (256 - helper_share) / 256;
+                k = k > 1 ? k - 1 : 1;
+            }
+            if (!__atomic_compare_exchange_n(&seg_claim, &s, s + k, 0, __ATOMIC_ACQ_REL,
                                              __ATOMIC_ACQUIRE))
                 continue;
-            seg_band(seg_list[lo]);
-            mine++;
+            if (k == 1)
+                seg_band(seg_list[lo]);
+            else
+                seg_bands((int)lo, (int)(lo + k));
+            mine += k;
+            first = 0;
         }
         /* the helper's bands: done, or one in flight (the game may have
          * preempted it mid-band: lift it above the game threads) */
@@ -1108,6 +1134,7 @@ static void seg_flush(void) {
         }
         psyz_seg_bands[0] += theirs;
         psyz_seg_bands[1] += mine;
+        helper_share = (helper_share * 7 + theirs * 256 / (uint32_t)nb) / 8;
         psyz_prof_dual_batches++;
     }
     seg_cnt = seg_prims = 0;
