@@ -441,7 +441,9 @@ void Draw_FreeCaches(void) {
     }
 #endif
 }
+static unsigned mclut_gen; /* (below) */
 void Draw_FlushCaches(void) {
+    mclut_gen++; /* the modulated palettes, built from what VRAM held */
 #ifdef SOFT_TILED_TEX
     tex_dirty_all();
 #else
