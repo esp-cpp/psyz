@@ -17,7 +17,8 @@ typedef struct {
      * loops by case (index as above, bit 5 the 4bpp pre-modulated palette
      * loop instead of clamp), and the rest by slot (Draw_ProfReport) */
     unsigned case_n[64];
-    unsigned slot_cy[12], slot_px[12], slot_n[12];
+    unsigned slot_cy[16], slot_px[16], slot_n[16];
+    unsigned slot_in[16], case_in[64]; /* instructions retired, beside the cycles */
 } __attribute__((aligned(64))) PsyzProf;
 extern PsyzProf psyz_prof_c[2];
 #endif

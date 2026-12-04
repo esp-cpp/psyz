@@ -673,12 +673,33 @@ unsigned psyz_texel_zero, psyz_texel_ok, psyz_flat_px;
 #if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
 /* the drawing loops' profile (Draw_ProfReport): cycles, pixels and calls */
 enum { PSLOT_SETUP, PSLOT_SPRITE, PSLOT_TILE, PSLOT_FLAT, PSLOT_FLAT_GEN, PSLOT_TEX_GEN,
-       PSLOT_LINE, PSLOT_FILL, PSLOT_LOAD, PSLOT_MOVE, PSLOT_STORE, PSLOT_N };
-#define PSLOT_T0(name) const uint32_t name = esp_cpu_get_cycle_count()
+       PSLOT_LINE, PSLOT_FILL, PSLOT_LOAD, PSLOT_MOVE, PSLOT_STORE, PSLOT_N,
+       /* the triangle setup's phases (part of PSLOT_SETUP's time) */
+       PSLOT_SU_CLIP = PSLOT_N, PSLOT_SU_TEX, PSLOT_SU_EDGE, PSLOT_SU_MOD, PSLOT_SU_GRAD, PSLOT_ALL };
+/* a phase of the triangle setup: the cycles since the last one */
+#define PSUB(k)                                                                \
+    do {                                                                       \
+        const uint32_t n_ = esp_cpu_get_cycle_count(), ni_ = prof_instret();   \
+        PsyzProf* pp_ = &PROFC;                                                \
+        pp_->slot_cy[k] += n_ - pt_c;                                          \
+        pp_->slot_in[k] += ni_ - pt_ci;                                        \
+        pp_->slot_n[k]++;                                                      \
+        pt_c = n_;                                                             \
+        pt_ci = ni_;                                                           \
+    } while (0)
+static inline uint32_t prof_instret(void) {
+    uint32_t v;
+    __asm__ volatile("csrr %0, instret" : "=r"(v));
+    return v;
+}
+#define PSLOT_T0(name)                                                         \
+    const uint32_t name##_i = prof_instret();                                  \
+    const uint32_t name = esp_cpu_get_cycle_count()
 #define PSLOT_ADD(k, t0, px)                                                   \
     do {                                                                       \
         PsyzProf* pp_ = &PROFC;                                                \
         pp_->slot_cy[k] += esp_cpu_get_cycle_count() - (t0);                   \
+        pp_->slot_in[k] += prof_instret() - t0##_i;                            \
         pp_->slot_px[k] += (unsigned)(px);                                     \
         pp_->slot_n[k]++;                                                      \
     } while (0)
@@ -688,6 +709,7 @@ enum { PSLOT_SETUP, PSLOT_SPRITE, PSLOT_TILE, PSLOT_FLAT, PSLOT_FLAT_GEN, PSLOT_
         PsyzProf* pp_ = &PROFC;                                                \
         const int k_ = (idx);                                                  \
         pp_->case_cy[k_] += esp_cpu_get_cycle_count() - pl_t0;                 \
+        pp_->case_in[k_] += prof_instret() - pl_t0_i;                          \
         pp_->case_n[k_]++;                                                     \
         pp_->case_rows[k_] += prof_acc[0];                                     \
         pp_->case_px[k_] += prof_acc[1];                                       \
@@ -697,6 +719,7 @@ enum { PSLOT_SETUP, PSLOT_SPRITE, PSLOT_TILE, PSLOT_FLAT, PSLOT_FLAT_GEN, PSLOT_
 #define PSLOT_ADD(k, t0, px) ((void)0)
 #define PSLOT_PX(k, px) ((void)0)
 #define PCASE_ADD(idx) ((void)0)
+#define PSUB(k) ((void)0)
 #endif
 static inline void put_texel(u16* dst, u16 texel, int r8, int g8, int b8,
                              int semi, int abr) {
@@ -1005,7 +1028,16 @@ static inline __attribute__((always_inline)) void tex_span_body(
  * the span pixels into a row of internal RAM instead of VRAM */
 int psyz_bench_skip;
 u16* psyz_bench_page; /* mode 5's internal-RAM texture page */
-SOFT_SPAN_IRAM static void tex_span_dispatch(const Tex* t, const TexSpan* sp,
+#ifdef SOFT_RASTER_PROF_SPANS
+/* modes 8 and 10 (timing only): a textured row's pixels go to a row of
+ * internal RAM, per core, instead of VRAM */
+static u16 bench_rows_c[2][1024 + 64];
+static inline u16* bench_dst_row(int xl) { return &bench_rows_c[soft_core()][xl & 1023]; }
+#endif
+#ifndef SOFT_DISPATCH_IRAM
+#define SOFT_DISPATCH_IRAM SOFT_SPAN_IRAM /* (the per-row dispatch: the reference path) */
+#endif
+SOFT_DISPATCH_IRAM static void tex_span_dispatch(const Tex* t, const TexSpan* sp,
                                                int gouraud, int semi, int modulate) {
     if (psyz_bench_skip == 1) return;
     TexSpan scratch_sp;
@@ -1109,6 +1141,24 @@ static inline long long div_area_16_fast(long long num, int area, float inv_area
     return neg ? -(long long)q : (long long)q;
 }
 int psyz_grad_check;     /* >0: compare float and exact per triangle, print this many */
+/* (num << 16 +- area/2) / area, rounded half away from zero, from a 2^32 /
+ * area reciprocal: the reference the float path must match (a function of
+ * its own: nested in raster_tri it pinned the setup's locals to the stack) */
+static long long div_area_16_exact(long long num, int area, unsigned long long inv_area) {
+    const int neg = num < 0;
+    unsigned long long mag = (unsigned long long)(neg ? -num : num);
+    unsigned long long q;
+    if (mag >= (1ull << 31) || area < 2) {
+        q = ((mag << 16) + (unsigned long long)area / 2) / (unsigned long long)area;
+    } else {
+        const unsigned long long m = (mag << 16) + (unsigned long long)area / 2;
+        q = (mag * inv_area) >> 16; /* <= exact */
+        long long rem = (long long)(m - q * (unsigned long long)area);
+        while (rem >= area) { q++; rem -= area; }
+        while (rem < 0) { q--; rem += area; }
+    }
+    return neg ? -(long long)q : (long long)q;
+}
 static inline int floordiv_i(int n, int d) {
     return n >= 0 ? n / d : -((-n + d - 1) / d);
 }
@@ -1342,6 +1392,9 @@ static inline __attribute__((always_inline)) void tex_rows_body(
         const int off = xl - q->minx;
         TexSpan sp;
         sp.dst = vram + y * VRAM_W + xl;
+#ifdef SOFT_RASTER_PROF_SPANS
+        if (psyz_bench_skip == 8 || psyz_bench_skip == 10) sp.dst = bench_dst_row(xl);
+#endif
         sp.n = xr - xl + 1;
 #ifdef SOFT_RASTER_PROF_SPANS
         q->prof[0]++;
@@ -1424,6 +1477,9 @@ static inline __attribute__((always_inline)) void tex_rows_pre4(const Tex* t, co
         const int off = xl - q->minx;
         TexSpan sp;
         sp.dst = vram + y * VRAM_W + xl;
+#ifdef SOFT_RASTER_PROF_SPANS
+        if (psyz_bench_skip == 8 || psyz_bench_skip == 10) sp.dst = bench_dst_row(xl);
+#endif
         sp.n = xr - xl + 1;
 #ifdef SOFT_RASTER_PROF_SPANS
         q->prof[0]++;
@@ -1472,6 +1528,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     const uint32_t prof_setup_t0 = esp_cpu_get_cycle_count();
 #endif
     PSLOT_T0(pt_t0);
+#if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+    uint32_t pt_c = pt_t0, pt_ci = pt_t0_i;
+#endif
     int ax = a->x + st.ox, ay = a->y + st.oy;
     int bx = b->x + st.ox, by = b->y + st.oy;
     int cx = c->x + st.ox, cy = c->y + st.oy;
@@ -1565,6 +1624,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 
     // edge setup: E(x,y) >= 0 inside, top-left edges get the <0 bias on the
     // others so shared edges paint exactly once
+    PSUB(PSLOT_SU_CLIP);
     int A0 = by - cy, B0 = cx - bx, C0 = bx * cy - by * cx;
     int A1 = cy - ay, B1 = ax - cx, C1 = cx * ay - cy * ax;
     int A2 = ay - by, B2 = bx - ax, C2 = ax * by - ay * bx;
@@ -1585,6 +1645,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         tex_mode = (!gouraud && a->r == 0x80 && a->g == 0x80 && a->b == 0x80) ? 0 : 1;
     }
 
+    PSUB(PSLOT_SU_TEX);
     int w0row = A0 * minx + B0 * miny + C0 + bias0;
     int w1row = A1 * minx + B1 * miny + C1 + bias1;
     int w2row = A2 * minx + B2 * miny + C2 + bias2;
@@ -1592,6 +1653,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     edge_dda_init(&edges[0], A0, B0, w0row);
     edge_dda_init(&edges[1], A1, B1, w1row);
     edge_dda_init(&edges[2], A2, B2, w2row);
+    PSUB(PSLOT_SU_EDGE);
     /* flat modulation's table: kept per core, rebuilt only when the colour
      * changes (a 96-entry rebuild cost more than drawing a small triangle) */
     static u16 mod_lut_c[2][96];
@@ -1606,8 +1668,10 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
                 mod_lut[32 + i] = (u16)(mod5(i, a->g) << 5);
                 mod_lut[64 + i] = (u16)(mod5(i, a->b) << 10);
             }
+            PSLOT_PX(PSLOT_SU_MOD, 1); /* (rebuilds) */
         }
     }
+    PSUB(PSLOT_SU_MOD);
 
     // Per-triangle attribute gradients, 16.16 fixed point. Xtensa has no fast
     // divider, and the first-correctness version paid 3-5 integer divisions
@@ -1635,23 +1699,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     const u64 inv_area = ((u64)1 << 32) / (u64)area;
 #endif
     s64 dx_, dy_;
-    s64 div_area_16(s64 num) /* (num << 16 +- area/2) / area, like the exact form */
-    {
-        const int neg = num < 0;
-        u64 mag = (u64)(neg ? -num : num);
-        u64 q;
-        if (mag >= (1ull << 31) || area < 2) {
-            q = ((mag << 16) + (u64)area / 2) / (u64)area;
-        } else {
-            const u64 m = (mag << 16) + (u64)area / 2;
-            q = (mag * inv_area) >> 16; /* <= exact */
-            s64 rem = (s64)(m - q * (u64)area);
-            while (rem >= area) { q++; rem -= area; }
-            while (rem < 0) { q--; rem += area; }
-        }
-        return neg ? -(s64)q : (s64)q;
-    }
-#define DIV_AREA_16(num) div_area_16((s64)(num))
+#define DIV_AREA_16(num) div_area_16_exact((s64)(num), area, inv_area)
 #if defined(SOFT_RASTER_FLOAT_GRAD)
     // Single-precision FPU: gradient = numerator * (65536 / area), rounded
     // to nearest. The numerators are under 2^21 and the float mantissa has
@@ -1706,6 +1754,12 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #endif
     const int band_k = miny - step_y0; /* rows from step_y0 to this band */
     e0r -= B0 * band_k; e1r -= B1 * band_k; e2r -= B2 * band_k;
+#if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+    if (gouraud && a->r == b->r && b->r == c->r && a->g == b->g && b->g == c->g && a->b == b->b && b->b == c->b) {
+        PSLOT_PX(PSLOT_SU_GRAD, 1); /* (equal colours) */
+        if (a->r == 0x80 && a->g == 0x80 && a->b == 0x80) PSLOT_PX(PSLOT_SU_CLIP, 1); /* (all neutral) */
+    }
+#endif
     if (gouraud) {
         GRAD(a->r, b->r, c->r) rdx = (fx)dx_; rdy = (fx)dy_;
         GRAD(a->g, b->g, c->g) gdx = (fx)dx_; gdy = (fx)dy_;
@@ -1788,6 +1842,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #endif
 
 #if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+    PSUB(PSLOT_SU_GRAD);
     PSLOT_ADD(PSLOT_SETUP, pt_t0, 0);
     unsigned prof_acc[2] = {0, 0}; /* rows, pixels */
 #endif
@@ -1801,6 +1856,13 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         q.prof = prof_acc;
 #endif
         const int bpp = t.bpp > 2 ? 2 : t.bpp;
+#ifdef SOFT_RASTER_PROF_SPANS
+        if ((psyz_bench_skip == 9 || psyz_bench_skip == 10) && psyz_bench_page) {
+            t.page = psyz_bench_page; /* (timing only: 4 rows of texels in internal RAM) */
+            t.vmask = 3;
+            t.vor &= 3;
+        }
+#endif
         if (bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1) {
             const int core = soft_core();
             uint32_t* mc = mclut_c[core];
@@ -2418,7 +2480,7 @@ int Draw_ExequeSync() { return 0; }
  * counters. They only grow (modulo 2^32): Draw_ProfCollect, called often
  * enough that none wraps twice in between, folds them into 64-bit totals.
  * One thread calls these. */
-#define PROF_NF (4 * 64 + 3 * 12)
+#define PROF_NF (4 * 64 + 3 * 16 + 16 + 64)
 static unsigned prof_last[2][PROF_NF], prof_cur[PROF_NF];
 static unsigned long long prof_tot[PROF_NF], prof_core_cy[2];
 void Draw_ProfCollect(void) {
@@ -2429,13 +2491,15 @@ void Draw_ProfCollect(void) {
         memcpy(prof_cur + 128, p->case_rows, sizeof p->case_rows);
         memcpy(prof_cur + 192, p->case_n, sizeof p->case_n);
         memcpy(prof_cur + 256, p->slot_cy, sizeof p->slot_cy);
-        memcpy(prof_cur + 268, p->slot_px, sizeof p->slot_px);
-        memcpy(prof_cur + 280, p->slot_n, sizeof p->slot_n);
+        memcpy(prof_cur + 272, p->slot_px, sizeof p->slot_px);
+        memcpy(prof_cur + 288, p->slot_n, sizeof p->slot_n);
+        memcpy(prof_cur + 304, p->slot_in, sizeof p->slot_in);
+        memcpy(prof_cur + 320, p->case_in, sizeof p->case_in);
         for (int i = 0; i < PROF_NF; i++) {
             const unsigned d = prof_cur[i] - prof_last[c][i];
             prof_last[c][i] = prof_cur[i];
             prof_tot[i] += d;
-            if (i < 64 || (i >= 256 && i < 268)) prof_core_cy[c] += d;
+            if (i < 64 || (i >= 256 && i < 256 + PSLOT_N)) prof_core_cy[c] += d;
         }
     }
 }
@@ -2445,25 +2509,30 @@ void Draw_ProfReset(void) {
     prof_core_cy[0] = prof_core_cy[1] = 0;
 }
 void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
-    static const char* const slot_name[PSLOT_N] = {"tri setup", "sprite", "tile", "flat tri", "flat tri*",
-                                                   "tex tri*", "line", "fill", "upload", "move", "readback"};
+    static const char* const slot_name[PSLOT_ALL] = {"tri setup", "sprite", "tile", "flat tri", "flat tri*",
+                                                     "tex tri*", "line", "fill", "upload", "move", "readback",
+                                                     "  setup: area/clip", "  setup: tex_from", "  setup: edges",
+                                                     "  setup: mod table", "  setup: gradients"};
     Draw_ProfCollect();
     const unsigned long long* cy = prof_tot;
     const unsigned long long* px = prof_tot + 64;
     const unsigned long long* rows = prof_tot + 128;
     const unsigned long long* n = prof_tot + 192;
     const unsigned long long* scy = prof_tot + 256;
-    const unsigned long long* spx = prof_tot + 268;
-    const unsigned long long* sn = prof_tot + 280;
+    const unsigned long long* spx = prof_tot + 272;
+    const unsigned long long* sn = prof_tot + 288;
+    const unsigned long long* sin = prof_tot + 304;
+    const unsigned long long* cin = prof_tot + 320;
     const unsigned long long all = prof_core_cy[0] + prof_core_cy[1];
     printf("[rprof] %s: drawing %u ms (core 1 %u, core 0 %u)\n", tag, (unsigned)(all / cy_per_ms),
            (unsigned)(prof_core_cy[1] / cy_per_ms), (unsigned)(prof_core_cy[0] / cy_per_ms));
-    for (int k = 0; k < PSLOT_N; k++) {
+    for (int k = 0; k < PSLOT_ALL; k++) {
         if (!sn[k]) continue;
-        printf("[rprof]   %-28s %6u ms %3u.%u%%  calls %8u  kpx %7u  cy/call %6u  cy/px %4u\n", slot_name[k],
-               (unsigned)(scy[k] / cy_per_ms), (unsigned)(all ? scy[k] * 100 / all : 0),
+        printf("[rprof]   %-28s %6u ms %3u.%u%%  calls %8u  kpx %7u  cy/call %6u  cy/px %4u  ins/call %5u  ipc %u.%02u\n",
+               slot_name[k], (unsigned)(scy[k] / cy_per_ms), (unsigned)(all ? scy[k] * 100 / all : 0),
                (unsigned)(all ? scy[k] * 1000 / all % 10 : 0), (unsigned)sn[k], (unsigned)(spx[k] / 1000),
-               (unsigned)(scy[k] / sn[k]), (unsigned)(spx[k] ? scy[k] / spx[k] : 0));
+               (unsigned)(scy[k] / sn[k]), (unsigned)(spx[k] ? scy[k] / spx[k] : 0), (unsigned)(sin[k] / sn[k]),
+               (unsigned)(scy[k] ? sin[k] * 100 / scy[k] / 100 : 0), (unsigned)(scy[k] ? sin[k] * 100 / scy[k] % 100 : 0));
     }
     for (int k = 0; k < 64; k++) {
         if (!n[k]) continue;
@@ -2472,11 +2541,12 @@ void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
         snprintf(name, sizeof name, "tex %2dbpp %s %s %s%s", bpp == 0 ? 4 : bpp == 1 ? 8 : 15,
                  (k & 4) ? "gouraud" : "flat", (k & 2) ? "semi" : "opaque", (k & 1) ? "mod" : "raw",
                  (k & 32) ? " pal" : "");
-        printf("[rprof]   %-28s %6u ms %3u.%u%%  tris %9u  kpx %7u  cy/px %4u  px/row %3u  px/tri %4u  rows-cy/tri %5u\n",
+        printf("[rprof]   %-28s %6u ms %3u.%u%%  tris %9u  kpx %7u  cy/px %4u  px/row %3u  px/tri %4u  rows-cy/tri %5u  ins/px %3u  ipc %u.%02u\n",
                name, (unsigned)(cy[k] / cy_per_ms), (unsigned)(all ? cy[k] * 100 / all : 0),
                (unsigned)(all ? cy[k] * 1000 / all % 10 : 0), (unsigned)n[k], (unsigned)(px[k] / 1000),
                (unsigned)(px[k] ? cy[k] / px[k] : 0), (unsigned)(rows[k] ? px[k] / rows[k] : 0),
-               (unsigned)(px[k] / n[k]), (unsigned)(cy[k] / n[k]));
+               (unsigned)(px[k] / n[k]), (unsigned)(cy[k] / n[k]), (unsigned)(px[k] ? cin[k] / px[k] : 0),
+               (unsigned)(cy[k] ? cin[k] * 100 / cy[k] / 100 : 0), (unsigned)(cy[k] ? cin[k] * 100 / cy[k] % 100 : 0));
     }
     memset(prof_tot, 0, sizeof prof_tot);
     prof_core_cy[0] = prof_core_cy[1] = 0;
