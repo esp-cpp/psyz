@@ -670,6 +670,34 @@ unsigned psyz_texel_zero, psyz_texel_ok, psyz_flat_px;
 #define PROF_END(k) (psyz_prof_cy[k] += esp_cpu_get_cycle_count() - prof_t0_, psyz_prof_n[k]++)
 /* tri_huge: polygons the PSX GPU would have refused for exceeding 1023x511 */
 #endif
+#if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+/* the drawing loops' profile (Draw_ProfReport): cycles, pixels and calls */
+enum { PSLOT_SETUP, PSLOT_SPRITE, PSLOT_TILE, PSLOT_FLAT, PSLOT_FLAT_GEN, PSLOT_TEX_GEN,
+       PSLOT_LINE, PSLOT_FILL, PSLOT_LOAD, PSLOT_MOVE, PSLOT_STORE, PSLOT_N };
+#define PSLOT_T0(name) const uint32_t name = esp_cpu_get_cycle_count()
+#define PSLOT_ADD(k, t0, px)                                                   \
+    do {                                                                       \
+        PsyzProf* pp_ = &PROFC;                                                \
+        pp_->slot_cy[k] += esp_cpu_get_cycle_count() - (t0);                   \
+        pp_->slot_px[k] += (unsigned)(px);                                     \
+        pp_->slot_n[k]++;                                                      \
+    } while (0)
+#define PSLOT_PX(k, px) (PROFC.slot_px[k] += (unsigned)(px))
+#define PCASE_ADD(idx)                                                         \
+    do {                                                                       \
+        PsyzProf* pp_ = &PROFC;                                                \
+        const int k_ = (idx);                                                  \
+        pp_->case_cy[k_] += esp_cpu_get_cycle_count() - pl_t0;                 \
+        pp_->case_n[k_]++;                                                     \
+        pp_->case_rows[k_] += prof_acc[0];                                     \
+        pp_->case_px[k_] += prof_acc[1];                                       \
+    } while (0)
+#else
+#define PSLOT_T0(name) ((void)0)
+#define PSLOT_ADD(k, t0, px) ((void)0)
+#define PSLOT_PX(k, px) ((void)0)
+#define PCASE_ADD(idx) ((void)0)
+#endif
 static inline void put_texel(u16* dst, u16 texel, int r8, int g8, int b8,
                              int semi, int abr) {
     if (texel == 0) {
@@ -738,6 +766,7 @@ SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage,
     if (i0 > i1 || j0 > j1) {
         return;
     }
+    PSLOT_PX(PSLOT_SPRITE, (i1 - i0 + 1) * (j1 - j0 + 1));
     tex_mark_dirty(x0 + i0, y0 + j0, x0 + i1, y0 + j1);
     for (int j = j0; j <= j1; j++) {
         u16* row = vram + (y0 + j) * VRAM_W;
@@ -805,6 +834,7 @@ SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, in
     int ya = y0 < st.y0 ? st.y0 : y0;
     int yb = y0 + h - 1 > st.y1 ? st.y1 : y0 + h - 1;
     tex_mark_dirty(xa, ya, xb, yb);
+    if (xa <= xb && ya <= yb) PSLOT_PX(PSLOT_TILE, (xb - xa + 1) * (yb - ya + 1));
 
     /* Opaque fill: nothing to read, nothing to interpolate, one colour for
      * every pixel -- so the general per-pixel path is all overhead. It matters
@@ -1200,12 +1230,49 @@ static unsigned bench_run(const Tex* pages, int npages, u16* dst_base, int dst_c
     }
     return (esp_cpu_get_cycle_count() - t0) / (unsigned)(n * spans);
 }
+/* DEV: the cost of a load walking down a column of rows (a texture's v, a
+ * triangle's rows), at VRAM's pitch and padded ones: cycles per load, warm
+ * (the column's 256 lines were just read) and the column's footprint */
+static unsigned pitch_walk(const u16* base, int pitch, int rows, int write) {
+    volatile u16 sink = 0;
+    u16* b = (u16*)base;
+    for (int v = 0; v < rows; v++) sink += b[v * pitch]; /* warm it */
+    const uint32_t t0 = esp_cpu_get_cycle_count();
+    for (int p = 0; p < 8; p++) {
+        if (write) {
+            for (int v = 0; v < rows; v++) b[v * pitch + p] = (u16)v;
+        } else {
+            unsigned acc = 0;
+            for (int v = 0; v < rows; v++) acc += b[v * pitch + p];
+            sink += (u16)acc;
+        }
+    }
+    (void)sink;
+    return (esp_cpu_get_cycle_count() - t0) / (unsigned)(8 * rows);
+}
+static void pitch_bench(void) {
+    static const int pitches[4] = {1024, 1040, 1056, 1088};
+    u16* buf = heap_caps_malloc((size_t)512 * 1088 * 2 + 64, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        printf("[bench] pitch: no memory\n");
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        printf("[bench] pitch %d halfwords: cycles per load, rows walked down a column: 32 %u, 64 %u, 128 %u, "
+               "256 %u, 512 %u | stores 256 %u\n",
+               pitches[k], pitch_walk(buf, pitches[k], 32, 0), pitch_walk(buf, pitches[k], 64, 0),
+               pitch_walk(buf, pitches[k], 128, 0), pitch_walk(buf, pitches[k], 256, 0),
+               pitch_walk(buf, pitches[k], 512, 0), pitch_walk(buf, pitches[k], 256, 1));
+    }
+    free(buf);
+}
 void Draw_Benchmark(void) {
     static int done;
     if (done || !vram) {
         return;
     }
     done = 1;
+    pitch_bench();
     for (int i = 0; i < 16; i++) {
         bench_clut[i] = (u16)(0x4210 + i * 0x421);
     }
@@ -1256,6 +1323,9 @@ typedef struct {
     int32_t rdx, rdy, gdx, gdy, bdx, bdy, udx, udy, vdx, vdy;
     int r8, g8, b8;
     const u16* lut;
+#ifdef SOFT_RASTER_PROF_SPANS
+    unsigned* prof; /* rows, pixels */
+#endif
 } TriRows;
 
 static inline __attribute__((always_inline)) void tex_rows_body(
@@ -1273,6 +1343,10 @@ static inline __attribute__((always_inline)) void tex_rows_body(
         TexSpan sp;
         sp.dst = vram + y * VRAM_W + xl;
         sp.n = xr - xl + 1;
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[0]++;
+        q->prof[1] += (unsigned)sp.n;
+#endif
         sp.ui = urow + off * q->udx;
         sp.vi = vrow + off * q->vdx;
         sp.udx = q->udx;
@@ -1351,6 +1425,10 @@ static inline __attribute__((always_inline)) void tex_rows_pre4(const Tex* t, co
         TexSpan sp;
         sp.dst = vram + y * VRAM_W + xl;
         sp.n = xr - xl + 1;
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[0]++;
+        q->prof[1] += (unsigned)sp.n;
+#endif
         sp.ui = urow + off * q->udx;
         sp.vi = vrow + off * q->vdx;
         sp.udx = q->udx;
@@ -1393,6 +1471,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
     const uint32_t prof_setup_t0 = esp_cpu_get_cycle_count();
 #endif
+    PSLOT_T0(pt_t0);
     int ax = a->x + st.ox, ay = a->y + st.oy;
     int bx = b->x + st.ox, by = b->y + st.oy;
     int cx = c->x + st.ox, cy = c->y + st.oy;
@@ -1708,11 +1787,19 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     psyz_prof_n[5]++;
 #endif
 
+#if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+    PSLOT_ADD(PSLOT_SETUP, pt_t0, 0);
+    unsigned prof_acc[2] = {0, 0}; /* rows, pixels */
+#endif
+    PSLOT_T0(pl_t0);
     if (psyz_bench_skip == 2) return;
     if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4) {
-        const TriRows q = {edges, minx, maxx, miny, maxy, rrow, grow, brow, urow, vrow,
-                           rdx, rdy, gdx, gdy, bdx, bdy, udx, udy, vdx, vdy,
-                           a->r, a->g, a->b, mod_lut};
+        TriRows q = {edges, minx, maxx, miny, maxy, rrow, grow, brow, urow, vrow,
+                     rdx, rdy, gdx, gdy, bdx, bdy, udx, udy, vdx, vdy,
+                     a->r, a->g, a->b, mod_lut};
+#ifdef SOFT_RASTER_PROF_SPANS
+        q.prof = prof_acc;
+#endif
         const int bpp = t.bpp > 2 ? 2 : t.bpp;
         if (bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1) {
             const int core = soft_core();
@@ -1733,9 +1820,11 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             TriRows qp = q;
             qp.lut = (const u16*)mc;
             (semi ? tex_rows_pre4_1 : tex_rows_pre4_0)(&t, &qp);
+            PCASE_ADD(32 | (semi ? 2 : 0) | 1);
             return;
         }
         tex_rows_fns[bpp][gouraud ? 1 : 0][semi ? 1 : 0][tex_mode ? 1 : 0](&t, &q);
+        PCASE_ADD((bpp << 3) | (gouraud ? 4 : 0) | (semi ? 2 : 0) | (gouraud || tex_mode ? 1 : 0));
         return;
     }
     // Fast path for the dominant WRP case: opaque untextured spans (the big
@@ -1761,6 +1850,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             fx bi = b0 + (fx)(xl - minx) * fbdx;
             u16* p = vram + y * VRAM_W + xl;
             int n = xr - xl + 1;
+#ifdef SOFT_RASTER_PROF_SPANS
+            prof_acc[1] += (unsigned)n;
+#endif
 #define SPAN_PIX()                                                             \
     (u16)((((unsigned)ri >> 19) & 0x1F) | ((((unsigned)gi >> 19) & 0x1F) << 5) \
           | ((((unsigned)bi >> 19) & 0x1F) << 10))
@@ -1783,6 +1875,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             }
 #undef SPAN_PIX
         }
+        PSLOT_ADD(PSLOT_FLAT, pl_t0, prof_acc[1]);
         return;
     }
 
@@ -1797,6 +1890,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         if (!edge_row(edges, minx, maxx, &xl, &xr)) {
             continue;
         }
+#ifdef SOFT_RASTER_PROF_SPANS
+        prof_acc[1] += (unsigned)(xr - xl + 1);
+#endif
         fx ri = rrow + (fx)(xl - minx) * rdx;
         fx gi = grow + (fx)(xl - minx) * gdx;
         fx bi = brow + (fx)(xl - minx) * bdx;
@@ -1840,6 +1936,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             }
         }
     }
+    PSLOT_ADD(textured ? PSLOT_TEX_GEN : PSLOT_FLAT_GEN, pl_t0, prof_acc[1]);
 }
 
 // Gouraud line, Bresenham over the major axis.
@@ -1906,6 +2003,7 @@ static void soft_clear_image(const PS1_RECT* rect, u8 r, u8 g, u8 b) {
         if (yy < st.band_y0 || yy > st.band_y1) {
             continue; /* the other worker's rows */
         }
+        PSLOT_PX(PSLOT_FILL, w);
         u16* row = vram + yy * VRAM_W;
         if (rect->x + w <= VRAM_W) {
             /* no wrap (the usual frame clear): words, not masked halfwords */
@@ -2137,8 +2235,12 @@ int Draw_PushPrim(u_long* packets, int max_len) {
                 pts[i].b = pts[0].b;
             }
         }
-        for (int i = 0; i + 1 < parsed; i++) {
-            raster_line(&pts[i], &pts[i + 1], isSemi);
+        {
+            PSLOT_T0(pln_t0);
+            for (int i = 0; i + 1 < parsed; i++) {
+                raster_line(&pts[i], &pts[i + 1], isSemi);
+            }
+            PSLOT_ADD(PSLOT_LINE, pln_t0, 0);
         }
         if (padding && len > 0) {
             packets++;
@@ -2188,13 +2290,16 @@ int Draw_PushPrim(u_long* packets, int max_len) {
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
             PROF_BEGIN();
 #endif
+            PSLOT_T0(prc_t0);
             if (isTextured) {
 #ifdef ESP_PLATFORM
                 Psyz_GpuFeedbackCheck(tpage);
 #endif
                 raster_sprite(&v[0], w, h, tpage, clut, isSemi);
+                PSLOT_ADD(PSLOT_SPRITE, prc_t0, 0);
             } else {
                 raster_tile(&v[0], w, h, isSemi, (cur_tpage >> 5) & 3);
+                PSLOT_ADD(PSLOT_TILE, prc_t0, 0);
             }
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
             PROF_END(isTextured ? 3 : 4);
@@ -2243,25 +2348,33 @@ void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
+    PSLOT_T0(pim_t0);
     soft_clear_image(rect, r, g, b);
+    PSLOT_ADD(PSLOT_FILL, pim_t0, 0);
 }
 void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
+    PSLOT_T0(pim_t0);
     soft_load_image(rect, (const u16*)p);
+    PSLOT_ADD(PSLOT_LOAD, pim_t0, rect->w * rect->h);
 }
 void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
+    PSLOT_T0(pim_t0);
     soft_store_image(rect, (u16*)p);
+    PSLOT_ADD(PSLOT_STORE, pim_t0, rect->w * rect->h);
 }
 void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
+    PSLOT_T0(pim_t0);
     soft_move_image(rect, (int)x, (int)y);
+    PSLOT_ADD(PSLOT_MOVE, pim_t0, rect->w * rect->h);
 }
 
 void Draw_DisplayEnable(unsigned int on) { display_enabled = (int)on; }
@@ -2299,3 +2412,73 @@ void Draw_ResetBuffer(void) {}
 void Draw_FlushBuffer(void) {}
 int Draw_ExequeSync() { return 0; }
 
+
+#if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
+/* The drawing loops' profile since the last report or reset, from both cores'
+ * counters. They only grow (modulo 2^32): Draw_ProfCollect, called often
+ * enough that none wraps twice in between, folds them into 64-bit totals.
+ * One thread calls these. */
+#define PROF_NF (4 * 64 + 3 * 12)
+static unsigned prof_last[2][PROF_NF], prof_cur[PROF_NF];
+static unsigned long long prof_tot[PROF_NF], prof_core_cy[2];
+void Draw_ProfCollect(void) {
+    for (int c = 0; c < 2; c++) {
+        const PsyzProf* p = &psyz_prof_c[c];
+        memcpy(prof_cur, p->case_cy, sizeof p->case_cy);
+        memcpy(prof_cur + 64, p->case_px, sizeof p->case_px);
+        memcpy(prof_cur + 128, p->case_rows, sizeof p->case_rows);
+        memcpy(prof_cur + 192, p->case_n, sizeof p->case_n);
+        memcpy(prof_cur + 256, p->slot_cy, sizeof p->slot_cy);
+        memcpy(prof_cur + 268, p->slot_px, sizeof p->slot_px);
+        memcpy(prof_cur + 280, p->slot_n, sizeof p->slot_n);
+        for (int i = 0; i < PROF_NF; i++) {
+            const unsigned d = prof_cur[i] - prof_last[c][i];
+            prof_last[c][i] = prof_cur[i];
+            prof_tot[i] += d;
+            if (i < 64 || (i >= 256 && i < 268)) prof_core_cy[c] += d;
+        }
+    }
+}
+void Draw_ProfReset(void) {
+    Draw_ProfCollect();
+    memset(prof_tot, 0, sizeof prof_tot);
+    prof_core_cy[0] = prof_core_cy[1] = 0;
+}
+void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
+    static const char* const slot_name[PSLOT_N] = {"tri setup", "sprite", "tile", "flat tri", "flat tri*",
+                                                   "tex tri*", "line", "fill", "upload", "move", "readback"};
+    Draw_ProfCollect();
+    const unsigned long long* cy = prof_tot;
+    const unsigned long long* px = prof_tot + 64;
+    const unsigned long long* rows = prof_tot + 128;
+    const unsigned long long* n = prof_tot + 192;
+    const unsigned long long* scy = prof_tot + 256;
+    const unsigned long long* spx = prof_tot + 268;
+    const unsigned long long* sn = prof_tot + 280;
+    const unsigned long long all = prof_core_cy[0] + prof_core_cy[1];
+    printf("[rprof] %s: drawing %u ms (core 1 %u, core 0 %u)\n", tag, (unsigned)(all / cy_per_ms),
+           (unsigned)(prof_core_cy[1] / cy_per_ms), (unsigned)(prof_core_cy[0] / cy_per_ms));
+    for (int k = 0; k < PSLOT_N; k++) {
+        if (!sn[k]) continue;
+        printf("[rprof]   %-28s %6u ms %3u.%u%%  calls %8u  kpx %7u  cy/call %6u  cy/px %4u\n", slot_name[k],
+               (unsigned)(scy[k] / cy_per_ms), (unsigned)(all ? scy[k] * 100 / all : 0),
+               (unsigned)(all ? scy[k] * 1000 / all % 10 : 0), (unsigned)sn[k], (unsigned)(spx[k] / 1000),
+               (unsigned)(scy[k] / sn[k]), (unsigned)(spx[k] ? scy[k] / spx[k] : 0));
+    }
+    for (int k = 0; k < 64; k++) {
+        if (!n[k]) continue;
+        char name[40];
+        const int bpp = (k >> 3) & 3;
+        snprintf(name, sizeof name, "tex %2dbpp %s %s %s%s", bpp == 0 ? 4 : bpp == 1 ? 8 : 15,
+                 (k & 4) ? "gouraud" : "flat", (k & 2) ? "semi" : "opaque", (k & 1) ? "mod" : "raw",
+                 (k & 32) ? " pal" : "");
+        printf("[rprof]   %-28s %6u ms %3u.%u%%  tris %9u  kpx %7u  cy/px %4u  px/row %3u  px/tri %4u  rows-cy/tri %5u\n",
+               name, (unsigned)(cy[k] / cy_per_ms), (unsigned)(all ? cy[k] * 100 / all : 0),
+               (unsigned)(all ? cy[k] * 1000 / all % 10 : 0), (unsigned)n[k], (unsigned)(px[k] / 1000),
+               (unsigned)(px[k] ? cy[k] / px[k] : 0), (unsigned)(rows[k] ? px[k] / rows[k] : 0),
+               (unsigned)(px[k] / n[k]), (unsigned)(cy[k] / n[k]));
+    }
+    memset(prof_tot, 0, sizeof prof_tot);
+    prof_core_cy[0] = prof_core_cy[1] = 0;
+}
+#endif
