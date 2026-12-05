@@ -1213,7 +1213,8 @@ static inline int64_t tri_edge_step(int dx, int dy) {
 }
 /* an attribute's gradient: its cross product with the edge vectors over the
  * triangle's, truncated to 12 fractional bits, as 8.24 */
-#define TRI_GRAD(num, det) ((attr_t)(((num) * 4096) / (det)) << 12)
+#define TRI_GRAD_Q(num, det) (((num) * 4096) / (det)) /* texels or levels a pixel, 12-bit fraction */
+#define TRI_GRAD(num, det) ((attr_t)TRI_GRAD_Q(num, det) << 12)
 
 /* A triangle's rows: the two sides at the first row, how they move, and at
  * which row the short side turns the corner at the middle vertex. */
@@ -1780,8 +1781,10 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     const SV* const s2 = sv[o2];
     const SV* const sc = sv[core];
     const int xc = px[core], yc = py[core];
-#define GRAD_X(f) TRI_GRAD((s1->f - s0->f) * (y2 - y1) - (s2->f - s1->f) * (y1 - y0), det)
-#define GRAD_Y(f) TRI_GRAD((x1 - x0) * (s2->f - s1->f) - (x2 - x1) * (s1->f - s0->f), det)
+#define GRAD_QX(f) TRI_GRAD_Q((s1->f - s0->f) * (y2 - y1) - (s2->f - s1->f) * (y1 - y0), det)
+#define GRAD_QY(f) TRI_GRAD_Q((x1 - x0) * (s2->f - s1->f) - (x2 - x1) * (s1->f - s0->f), det)
+#define GRAD_X(f) ((attr_t)GRAD_QX(f) << 12)
+#define GRAD_Y(f) ((attr_t)GRAD_QY(f) << 12)
 #define PLANE_ROW(f, dx, dy)                                                   \
     (((((attr_t)sc->f << 12) + 2048) << 12) - (attr_t)xc * (dx) + (attr_t)(ylo - yc) * (dy))
     attr_t rdx = 0, rdy = 0, gdx = 0, gdy = 0, bdx = 0, bdy = 0;
@@ -1818,23 +1821,26 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         clamp = cmax > 0x84;
     }
     if (textured) {
-        udx = GRAD_X(u); udy = GRAD_Y(u);
-        vdx = GRAD_X(v); vdy = GRAD_Y(v);
+        const int qux = GRAD_QX(u), quy = GRAD_QY(u), qvx = GRAD_QX(v), qvy = GRAD_QY(v);
+        udx = (attr_t)qux << 12; udy = (attr_t)quy << 12;
+        vdx = (attr_t)qvx << 12; vdy = (attr_t)qvy << 12;
+        (void)qux; (void)quy; (void)qvx; (void)qvy;
         urow = PLANE_ROW(u, udx, udy);
         vrow = PLANE_ROW(v, vdx, vdy);
 #ifdef SOFT_MIP_TEX
         {
-            /* texels per pixel along x and y, from the larger axis step
-             * (magnitudes unsigned: a 128-texel step is 0x80000000) */
-#define ATTR_MAG(d) ((int32_t)(d) < 0 ? 0u - (uint32_t)(d) : (uint32_t)(d))
-            uint32_t s = ATTR_MAG(udx), s2 = ATTR_MAG(vdx);
+            /* texels per pixel along x and y, from the larger axis step:
+             * the divisions' own results (12-bit fraction), not the packed
+             * 8.24 steps, which wrap past 128 texels a pixel */
+#define GRAD_MAG(q) ((q) < 0 ? 0u - (uint32_t)(q) : (uint32_t)(q))
+            uint32_t s = GRAD_MAG(qux), s2 = GRAD_MAG(qvx);
             if (s2 > s) s = s2;
-            s2 = ATTR_MAG(udy);
+            s2 = GRAD_MAG(quy);
             if (s2 > s) s = s2;
-            s2 = ATTR_MAG(vdy);
+            s2 = GRAD_MAG(qvy);
             if (s2 > s) s = s2;
-#undef ATTR_MAG
-            const int level = s >= (8u << 24) ? 3 : s >= (4u << 24) ? 2 : s >= (2u << 24) ? 1 : 0;
+#undef GRAD_MAG
+            const int level = s >= (8u << 12) ? 3 : s >= (4u << 12) ? 2 : s >= (2u << 12) ? 1 : 0;
 #ifdef ESP_PLATFORM
             PROFC.mip_tris[level]++;
 #endif
@@ -1853,6 +1859,8 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     }
 #undef GRAD_X
 #undef GRAD_Y
+#undef GRAD_QX
+#undef GRAD_QY
 #undef PLANE_ROW
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
     /* slot 5: the per-triangle setup, from entry to here */
