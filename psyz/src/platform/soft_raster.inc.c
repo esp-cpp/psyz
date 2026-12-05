@@ -349,7 +349,21 @@ typedef struct {
 
 /* tex_from's memo (below) is valid while this stands still: the palette
  * caches flushed move it */
-static volatile unsigned tex_gen = 1;
+/* Generation counters both workers bump (each runs the fills and uploads
+ * of its bands): atomic, or a worker paused between the load and the store
+ * (the helper runs below the game) could write back an older value over
+ * the other's bumps and make a stale memo or palette valid again. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+typedef volatile long soft_gen_t;
+#define GEN_BUMP(g) ((void)_InterlockedIncrement(&(g)))
+#define GEN_LOAD(g) ((unsigned)(g))
+#else
+typedef unsigned soft_gen_t;
+#define GEN_BUMP(g) ((void)__atomic_fetch_add(&(g), 1u, __ATOMIC_SEQ_CST))
+#define GEN_LOAD(g) ((unsigned)__atomic_load_n(&(g), __ATOMIC_ACQUIRE))
+#endif
+static soft_gen_t tex_gen = 1;
 #ifndef SOFT_CLUT_CACHE_CAPS
 #define SOFT_CLUT_CACHE_CAPS MALLOC_CAP_INTERNAL /* where the board keeps the CLUT cache */
 #endif
@@ -423,7 +437,7 @@ static u8 clut_cache_next_c[2];
 static void clut_cache_flush(void) {
     /* both cores': a VRAM block operation executed on one worker (MoveImage
      * between barriers) invalidates the other's cached palettes too */
-    tex_gen++;
+    GEN_BUMP(tex_gen);
     for (int c = 0; c < 2; c++) {
         for (int i = 0; i < 8; i++) {
             clut_cache_key_c[c][i] = 0xFFFF;
@@ -436,7 +450,7 @@ void** Draw_ClutCacheSlot(void) { return (void**)clut_cache_c; } /* both cores' 
 /* at cart shutdown: every heap allocation of the rasterizer (the statics
  * holding the pointers are reset before the next launch) */
 void Draw_FreeCaches(void) {
-    tex_gen++; /* tex_from's memo points into the palette caches freed here */
+    GEN_BUMP(tex_gen); /* tex_from's memo points into the palette caches freed here */
     for (int c = 0; c < 2; c++) {
         free(clut_cache_c[c]);
         clut_cache_c[c] = NULL;
@@ -459,10 +473,10 @@ void Draw_FreeCaches(void) {
     }
 #endif
 }
-static unsigned mclut_gen; /* (below) */
+static soft_gen_t mclut_gen; /* (below) */
 void Draw_FlushCaches(void) {
-    mclut_gen++; /* the modulated palettes, built from what VRAM held */
-    tex_gen++;
+    GEN_BUMP(mclut_gen); /* the modulated palettes, built from what VRAM held */
+    GEN_BUMP(tex_gen);
 #ifdef SOFT_TILED_TEX
     tex_dirty_all();
 #else
@@ -588,7 +602,7 @@ static inline Tex tex_from(u16 tpage, u16 clut) {
     const int core = soft_core();
     TexMemo* const m = &tex_memo_c[core];
     const TexWindow* const w = &tw_c[core];
-    const unsigned gen = tex_gen;
+    const unsigned gen = GEN_LOAD(tex_gen);
     if (m->gen == gen && m->tpage == tpage && m->clut == clut && m->t.umask == w->uand &&
         m->t.uor == w->uor && m->t.vmask == w->vand && m->t.vor == w->vor) {
         if (m->fb) {
@@ -1492,7 +1506,7 @@ SOFT_SPAN_IRAM static void tex_rows_pre4w_0(const Tex* t, const TriRows* q) { te
 SOFT_SPAN_IRAM static void tex_rows_pre4w_1(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 1, 1); }
 /* the modulated palettes, per core; any VRAM write (uploads, moves, fills)
  * moves the generation and drops them all */
-static unsigned mclut_gen = 1;
+static soft_gen_t mclut_gen = 1;
 static uint32_t mclut_c[2][16];
 static unsigned mclut_key_c[2][3];
 
@@ -1904,8 +1918,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             uint32_t* mc = mclut_c[cid];
             unsigned* key = mclut_key_c[cid];
             const unsigned ck = (unsigned)a->r | ((unsigned)a->g << 8) | ((unsigned)a->b << 16);
-            if (key[0] != mclut_gen || key[1] != clut || key[2] != ck) {
-                key[0] = mclut_gen;
+            const unsigned mgen = GEN_LOAD(mclut_gen);
+            if (key[0] != mgen || key[1] != clut || key[2] != ck) {
+                key[0] = mgen;
                 key[1] = clut;
                 key[2] = ck;
                 for (int i = 0; i < 16; i++) {
@@ -1988,7 +2003,7 @@ static inline int vram_clamp_h(const PS1_RECT* rect) {
 }
 
 static void soft_clear_image(const PS1_RECT* rect, u8 r, u8 g, u8 b) {
-    mclut_gen++; /* modulated palettes may be stale */
+    GEN_BUMP(mclut_gen); /* modulated palettes may be stale */
     clut_cache_flush();
     u16 c = (u16)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
     int w = vram_clamp_w(rect, "clear"), h = vram_clamp_h(rect);
@@ -2024,7 +2039,7 @@ static void soft_clear_image(const PS1_RECT* rect, u8 r, u8 g, u8 b) {
 }
 
 static void soft_load_image(const PS1_RECT* rect, const u16* src) {
-    mclut_gen++; /* modulated palettes may be stale */
+    GEN_BUMP(mclut_gen); /* modulated palettes may be stale */
     if (!src) {
         // The PSX's DMA read open bus at address 0 and uploaded garbage
         // without complaint -- MGS's menu does exactly this on purpose
@@ -2060,7 +2075,7 @@ static void soft_store_image(const PS1_RECT* rect, u16* dst) {
 }
 
 static void soft_move_image(const PS1_RECT* rect, int dx, int dy) {
-    mclut_gen++; /* modulated palettes may be stale */
+    GEN_BUMP(mclut_gen); /* modulated palettes may be stale */
     clut_cache_flush();
     int w = vram_clamp_w(rect, "move"), h = vram_clamp_h(rect);
     // clip so both source and destination stay inside VRAM
