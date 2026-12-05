@@ -9,6 +9,32 @@
 // resolution and the packet parser, the core provides state + rasterization +
 // VRAM block ops, and both compile as ONE unit so the hot paths inline.
 
+/* Two rasterizer workers (one per core) execute the same command stream over
+ * different bands of rows, so every piece of drawing state is per core:
+ * the draw area and offset, the mask, the texpage mode, the CLUT cache. */
+#if defined(ESP_PLATFORM) && defined(__riscv)
+#include "esp_cpu.h"
+/* mhartid, read without esp_cpu_get_core_id()'s volatile: the workers are
+ * pinned to their cores, so the compiler may read it once and reuse it.
+ * Through the volatile read every access to the per-core state (st.x0,
+ * st.ox, the window, the mask...) re-read the CSR and rebuilt the address,
+ * about six instructions each, dozens of times a triangle. */
+static inline __attribute__((always_inline)) int soft_core(void) {
+    int id;
+    __asm__("csrr %0, mhartid" : "=r"(id));
+    return id;
+}
+#elif defined(ESP_PLATFORM)
+#include "esp_cpu.h"
+static inline int soft_core(void) { return (int)esp_cpu_get_core_id(); }
+#elif defined(SOFT_RASTER_HOST_CORES)
+/* a desktop shell running two workers says which one each thread is */
+extern __thread int psyz_host_core;
+static inline int soft_core(void) { return psyz_host_core; }
+#else
+static inline int soft_core(void) { return 0; }
+#endif
+
 // ---- shared-macro shims -----------------------------------------------------
 // When the PC shell includes sdl3_common.h first it already provides these;
 // the ESP32 build defines SOFT_RASTER_STANDALONE and gets them here.
@@ -22,28 +48,6 @@
 #define EXTRA_VERTEX 0x08
 #define GOURAUD 0x10
 #define TRIANGLE 0x20
-/* Two rasterizer workers (one per core) execute the same command stream over
- * different bands of rows, so every piece of drawing state is per core:
- * the draw area and offset, the mask, the texpage mode, the CLUT cache. */
-#ifdef ESP_PLATFORM
-#include "esp_cpu.h"
-/* mhartid, read without esp_cpu_get_core_id()'s volatile: the workers are
- * pinned to their cores, so the compiler may read it once and reuse it.
- * Through the volatile read every access to the per-core state (st.x0,
- * st.ox, the window, the mask...) re-read the CSR and rebuilt the address,
- * about six instructions each, dozens of times a triangle. */
-static inline __attribute__((always_inline)) int soft_core(void) {
-    int id;
-    __asm__("csrr %0, mhartid" : "=r"(id));
-    return id;
-}
-#elif defined(SOFT_RASTER_HOST_CORES)
-/* a desktop shell running two workers says which one each thread is */
-extern __thread int psyz_host_core;
-static inline int soft_core(void) { return psyz_host_core; }
-#else
-static inline int soft_core(void) { return 0; }
-#endif
 static unsigned short cur_tpage_c[2];
 #define cur_tpage cur_tpage_c[soft_core()]
 #ifdef ESP_PLATFORM
@@ -432,6 +436,7 @@ void** Draw_ClutCacheSlot(void) { return (void**)clut_cache_c; } /* both cores' 
 /* at cart shutdown: every heap allocation of the rasterizer (the statics
  * holding the pointers are reset before the next launch) */
 void Draw_FreeCaches(void) {
+    tex_gen++; /* tex_from's memo points into the palette caches freed here */
     for (int c = 0; c < 2; c++) {
         free(clut_cache_c[c]);
         clut_cache_c[c] = NULL;
@@ -1190,7 +1195,8 @@ SOFT_DISPATCH_IRAM static void tex_span_dispatch(const Tex* t, const TexSpan* sp
  * The bounds the console imposes (at most 1023 wide and 511 tall) keep every
  * product here inside 32 bits. */
 static inline int64_t tri_edge_x(int x) {
-    return ((int64_t)x << 32) + (((int64_t)1 << 32) - (1 << 11));
+    /* (a multiply: x is negative left of the screen, where a shift is undefined) */
+    return (int64_t)x * ((int64_t)1 << 32) + (((int64_t)1 << 32) - (1 << 11));
 }
 /* dx * 2^32 / dy rounded away from zero, dy > 0, |dx| < 2^11: three 32-bit
  * divides of 16 bits each instead of a 64-bit library division */
@@ -1559,7 +1565,7 @@ __attribute__((noinline)) SOFT_RASTER_IRAM static void tri_flat_rows(const TriRo
 }
 // Generic loop: the reference the specialised paths match.
 __attribute__((noinline)) static void tri_generic_rows(const Tex* t, const TriRows* q, int textured,
-                                                       int gouraud, int semi, int tex_mode, int cid) {
+                                                       int gouraud, int semi, int tex_mode) {
     TriEdges e = q->e;
     attr_t rrow = q->rrow, grow = q->grow, brow = q->brow, urow = q->urow, vrow = q->vrow;
     const attr_t rdx = q->rdx, gdx = q->gdx, bdx = q->bdx, udx = q->udx, vdx = q->vdx;
@@ -1603,7 +1609,7 @@ __attribute__((noinline)) static void tri_generic_rows(const Tex* t, const TriRo
                 g8 = ATTR_INT(gi);
                 b8 = ATTR_INT(bi);
             }
-            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage_c[cid] >> 5) & 3);
+            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage >> 5) & 3);
         }
     }
 }
@@ -1818,15 +1824,17 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         vrow = PLANE_ROW(v, vdx, vdy);
 #ifdef SOFT_MIP_TEX
         {
-            /* texels per pixel along x and y, from the larger axis step */
-            int32_t s = (int32_t)udx < 0 ? -(int32_t)udx : (int32_t)udx;
-            int32_t s2 = (int32_t)vdx < 0 ? -(int32_t)vdx : (int32_t)vdx;
+            /* texels per pixel along x and y, from the larger axis step
+             * (magnitudes unsigned: a 128-texel step is 0x80000000) */
+#define ATTR_MAG(d) ((int32_t)(d) < 0 ? 0u - (uint32_t)(d) : (uint32_t)(d))
+            uint32_t s = ATTR_MAG(udx), s2 = ATTR_MAG(vdx);
             if (s2 > s) s = s2;
-            s2 = (int32_t)udy < 0 ? -(int32_t)udy : (int32_t)udy;
+            s2 = ATTR_MAG(udy);
             if (s2 > s) s = s2;
-            s2 = (int32_t)vdy < 0 ? -(int32_t)vdy : (int32_t)vdy;
+            s2 = ATTR_MAG(vdy);
             if (s2 > s) s = s2;
-            const int level = s >= (8 << 24) ? 3 : s >= (4 << 24) ? 2 : s >= (2 << 24) ? 1 : 0;
+#undef ATTR_MAG
+            const int level = s >= (8u << 24) ? 3 : s >= (4u << 24) ? 2 : s >= (2u << 24) ? 1 : 0;
 #ifdef ESP_PLATFORM
             PROFC.mip_tris[level]++;
 #endif
@@ -1914,7 +1922,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         PSLOT_ADD(PSLOT_FLAT, pl_t0, prof_acc[1]);
         return;
     }
-    tri_generic_rows(&t, &q, textured, gouraud, semi, tex_mode, cid);
+    tri_generic_rows(&t, &q, textured, gouraud, semi, tex_mode);
     PSLOT_ADD(textured ? PSLOT_TEX_GEN : PSLOT_FLAT_GEN, pl_t0, prof_acc[1]);
 }
 
