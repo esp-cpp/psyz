@@ -692,7 +692,42 @@ static inline uint32_t prof_instret(void) {
     __asm__ volatile("csrr %0, instret" : "=r"(v));
     return v;
 }
+#ifdef SOFT_RASTER_PROF_MISS
+/* The cache's access counters, per core: L1 instruction, L1 data and L2
+ * instruction misses. Three register reads at each end of a measurement,
+ * which is why it is a profile of its own. Draw_ProfReset turns them on. */
+#include "soc/cache_reg.h"
+typedef struct {
+    uint32_t im, dm, i2;
+} ProfMiss;
+static inline ProfMiss prof_miss(void) {
+    const int c = soft_core();
+    ProfMiss m;
+    m.im = REG_READ(c ? CACHE_L1_IBUS1_ACS_MISS_CNT_REG : CACHE_L1_IBUS0_ACS_MISS_CNT_REG);
+    m.dm = REG_READ(c ? CACHE_L1_DBUS1_ACS_MISS_CNT_REG : CACHE_L1_DBUS0_ACS_MISS_CNT_REG);
+    m.i2 = REG_READ(c ? CACHE_L2_IBUS1_ACS_MISS_CNT_REG : CACHE_L2_IBUS0_ACS_MISS_CNT_REG);
+    return m;
+}
+static inline void prof_miss_on(void) {
+    REG_SET_BIT(CACHE_L1_CACHE_ACS_CNT_CTRL_REG, CACHE_L1_IBUS0_CNT_ENA | CACHE_L1_IBUS1_CNT_ENA |
+                                                     CACHE_L1_DBUS0_CNT_ENA | CACHE_L1_DBUS1_CNT_ENA);
+    REG_SET_BIT(CACHE_L2_CACHE_ACS_CNT_CTRL_REG, CACHE_L2_IBUS0_CNT_ENA | CACHE_L2_IBUS1_CNT_ENA);
+}
+#define PMISS_T0(name) const ProfMiss name##_m = prof_miss()
+#define PMISS_ADD(pfx, k, t0)                                                  \
+    do {                                                                       \
+        const ProfMiss m_ = prof_miss();                                       \
+        pp_->pfx##_im[k] += m_.im - t0##_m.im;                                 \
+        pp_->pfx##_dm[k] += m_.dm - t0##_m.dm;                                 \
+        pp_->pfx##_i2[k] += m_.i2 - t0##_m.i2;                                 \
+    } while (0)
+#else
+#define PMISS_T0(name) ((void)0)
+#define PMISS_ADD(pfx, k, t0) ((void)0)
+static inline void prof_miss_on(void) {}
+#endif
 #define PSLOT_T0(name)                                                         \
+    PMISS_T0(name);                                                            \
     const uint32_t name##_i = prof_instret();                                  \
     const uint32_t name = esp_cpu_get_cycle_count()
 #define PSLOT_ADD(k, t0, px)                                                   \
@@ -700,6 +735,7 @@ static inline uint32_t prof_instret(void) {
         PsyzProf* pp_ = &PROFC;                                                \
         pp_->slot_cy[k] += esp_cpu_get_cycle_count() - (t0);                   \
         pp_->slot_in[k] += prof_instret() - t0##_i;                            \
+        PMISS_ADD(slot, k, t0);                                                \
         pp_->slot_px[k] += (unsigned)(px);                                     \
         pp_->slot_n[k]++;                                                      \
     } while (0)
@@ -710,6 +746,7 @@ static inline uint32_t prof_instret(void) {
         const int k_ = (idx);                                                  \
         pp_->case_cy[k_] += esp_cpu_get_cycle_count() - pl_t0;                 \
         pp_->case_in[k_] += prof_instret() - pl_t0_i;                          \
+        PMISS_ADD(case, k_, pl_t0);                                            \
         pp_->case_n[k_]++;                                                     \
         pp_->case_rows[k_] += prof_acc[0];                                     \
         pp_->case_px[k_] += prof_acc[1];                                       \
@@ -2294,7 +2331,7 @@ int Draw_ExequeSync() { return 0; }
  * counters. They only grow (modulo 2^32): Draw_ProfCollect, called often
  * enough that none wraps twice in between, folds them into 64-bit totals.
  * One thread calls these. */
-#define PROF_NF (4 * 64 + 3 * 16 + 16 + 64)
+#define PROF_NF (4 * 64 + 3 * 16 + 16 + 64 + 3 * 16 + 3 * 64)
 static unsigned prof_last[2][PROF_NF], prof_cur[PROF_NF];
 static unsigned long long prof_tot[PROF_NF], prof_core_cy[2];
 void Draw_ProfCollect(void) {
@@ -2309,6 +2346,12 @@ void Draw_ProfCollect(void) {
         memcpy(prof_cur + 288, p->slot_n, sizeof p->slot_n);
         memcpy(prof_cur + 304, p->slot_in, sizeof p->slot_in);
         memcpy(prof_cur + 320, p->case_in, sizeof p->case_in);
+        memcpy(prof_cur + 384, p->slot_im, sizeof p->slot_im);
+        memcpy(prof_cur + 400, p->slot_dm, sizeof p->slot_dm);
+        memcpy(prof_cur + 416, p->slot_i2, sizeof p->slot_i2);
+        memcpy(prof_cur + 432, p->case_im, sizeof p->case_im);
+        memcpy(prof_cur + 496, p->case_dm, sizeof p->case_dm);
+        memcpy(prof_cur + 560, p->case_i2, sizeof p->case_i2);
         for (int i = 0; i < PROF_NF; i++) {
             const unsigned d = prof_cur[i] - prof_last[c][i];
             prof_last[c][i] = prof_cur[i];
@@ -2318,6 +2361,7 @@ void Draw_ProfCollect(void) {
     }
 }
 void Draw_ProfReset(void) {
+    prof_miss_on();
     Draw_ProfCollect();
     memset(prof_tot, 0, sizeof prof_tot);
     prof_core_cy[0] = prof_core_cy[1] = 0;
@@ -2337,6 +2381,12 @@ void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
     const unsigned long long* sn = prof_tot + 288;
     const unsigned long long* sin = prof_tot + 304;
     const unsigned long long* cin = prof_tot + 320;
+    const unsigned long long* sim = prof_tot + 384;
+    const unsigned long long* sdm = prof_tot + 400;
+    const unsigned long long* si2 = prof_tot + 416;
+    const unsigned long long* cim = prof_tot + 432;
+    const unsigned long long* cdm = prof_tot + 496;
+    const unsigned long long* ci2 = prof_tot + 560;
     const unsigned long long all = prof_core_cy[0] + prof_core_cy[1];
     printf("[rprof] %s: drawing %u ms (core 1 %u, core 0 %u)\n", tag, (unsigned)(all / cy_per_ms),
            (unsigned)(prof_core_cy[1] / cy_per_ms), (unsigned)(prof_core_cy[0] / cy_per_ms));
@@ -2347,6 +2397,12 @@ void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
                (unsigned)(all ? scy[k] * 1000 / all % 10 : 0), (unsigned)sn[k], (unsigned)(spx[k] / 1000),
                (unsigned)(scy[k] / sn[k]), (unsigned)(spx[k] ? scy[k] / spx[k] : 0), (unsigned)(sin[k] / sn[k]),
                (unsigned)(scy[k] ? sin[k] * 100 / scy[k] / 100 : 0), (unsigned)(scy[k] ? sin[k] * 100 / scy[k] % 100 : 0));
+#ifdef SOFT_RASTER_PROF_MISS
+        if (sim[k] | sdm[k])
+            printf("[rprof]   %-28s misses per call: L1 instr %u.%02u  L1 data %u.%02u  L2 instr %u.%02u\n", slot_name[k],
+                   (unsigned)(sim[k] / sn[k]), (unsigned)(sim[k] * 100 / sn[k] % 100), (unsigned)(sdm[k] / sn[k]),
+                   (unsigned)(sdm[k] * 100 / sn[k] % 100), (unsigned)(si2[k] / sn[k]), (unsigned)(si2[k] * 100 / sn[k] % 100));
+#endif
     }
     for (int k = 0; k < 64; k++) {
         if (!n[k]) continue;
@@ -2361,6 +2417,11 @@ void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
                (unsigned)(px[k] ? cy[k] / px[k] : 0), (unsigned)(rows[k] ? px[k] / rows[k] : 0),
                (unsigned)(px[k] / n[k]), (unsigned)(cy[k] / n[k]), (unsigned)(px[k] ? cin[k] / px[k] : 0),
                (unsigned)(cy[k] ? cin[k] * 100 / cy[k] / 100 : 0), (unsigned)(cy[k] ? cin[k] * 100 / cy[k] % 100 : 0));
+#ifdef SOFT_RASTER_PROF_MISS
+        printf("[rprof]   %-28s misses per triangle: L1 instr %u.%02u  L1 data %u.%02u  L2 instr %u.%02u\n", name,
+               (unsigned)(cim[k] / n[k]), (unsigned)(cim[k] * 100 / n[k] % 100), (unsigned)(cdm[k] / n[k]),
+               (unsigned)(cdm[k] * 100 / n[k] % 100), (unsigned)(ci2[k] / n[k]), (unsigned)(ci2[k] * 100 / n[k] % 100));
+#endif
     }
     memset(prof_tot, 0, sizeof prof_tot);
     prof_core_cy[0] = prof_core_cy[1] = 0;
