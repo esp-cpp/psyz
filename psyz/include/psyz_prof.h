@@ -19,6 +19,9 @@ typedef struct {
     unsigned case_n[64];
     unsigned slot_cy[16], slot_px[16], slot_n[16];
     unsigned slot_in[16], case_in[64]; /* instructions retired, beside the cycles */
+    /* SOFT_RASTER_PROF_MISS: the core's L1 instruction, L1 data and L2
+     * instruction cache misses, from the cache's own access counters */
+    unsigned slot_im[16], slot_dm[16], slot_i2[16], case_im[64], case_dm[64], case_i2[64];
 } __attribute__((aligned(64))) PsyzProf;
 extern PsyzProf psyz_prof_c[2];
 #endif
