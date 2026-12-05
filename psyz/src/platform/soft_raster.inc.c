@@ -325,6 +325,13 @@ int psyz_fb_texture_seen;
     } while (0)
 // true while either mode is on: the paired-store fast paths step aside
 #define MASK_ACTIVE() (st.mask_or | st.mask_check)
+/* Setting the mask bit alone (no check) only ORs 0x8000 into every pixel
+ * written, which the fast paths do themselves: they step aside for the check
+ * only. MGS draws everything with the bit set. The reference mode
+ * (psyz_tex_rows 0) keeps MASK_WRITE for both, so comparing the modes covers
+ * these paths too. */
+extern int psyz_tex_rows;
+#define MASK_FAST() (!st.mask_check && (!st.mask_or || psyz_tex_rows))
 
 #ifdef SOFT_RASTER_STANDALONE
 void Draw_SetMask(int bit0, int bit1) {
@@ -902,9 +909,11 @@ SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage,
             // one 32-bit store. Per-texel semantics are identical to the
             // general path (texel 0 stays transparent, neutral mod is a
             // passthrough), so output is bit-for-bit the same.
-            if (!semi && !MASK_ACTIVE() && v->r == 0x80 && v->g == 0x80 && v->b == 0x80 &&
+            if (!semi && MASK_FAST() && v->r == 0x80 && v->g == 0x80 && v->b == 0x80 &&
                 ((v->u + i0) & 3) == 0 && ((i1 - i0) & 3) == 3) {
                 u16* dst = &row[x0 + i0];
+                const u16 mor = st.mask_or;
+                const u32 mor2 = (u32)mor * 0x10001u;
                 for (int n = i0; n <= i1; n += 4) {
                     u16 hw = TEX_HW(t.tbase, t.page, (((v->u + n) & t.umask) | t.uor) >> 2, tv);
                     u16 a = t.clut[hw & 0xF];
@@ -912,16 +921,16 @@ SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage,
                     u16 c = t.clut[(hw >> 8) & 0xF];
                     u16 d = t.clut[(hw >> 12) & 0xF];
                     if (a && b) {
-                        *(u32*)dst = (u32)a | ((u32)b << 16);
+                        *(u32*)dst = ((u32)a | ((u32)b << 16)) | mor2;
                     } else {
-                        if (a) dst[0] = a;
-                        if (b) dst[1] = b;
+                        if (a) dst[0] = a | mor;
+                        if (b) dst[1] = b | mor;
                     }
                     if (c && d) {
-                        *(u32*)(dst + 2) = (u32)c | ((u32)d << 16);
+                        *(u32*)(dst + 2) = ((u32)c | ((u32)d << 16)) | mor2;
                     } else {
-                        if (c) dst[2] = c;
-                        if (d) dst[3] = d;
+                        if (c) dst[2] = c | mor;
+                        if (d) dst[3] = d | mor;
                     }
                     dst += 4;
                 }
@@ -949,6 +958,22 @@ SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage,
     }
 }
 
+/* A platform's block fill (the P4's PPA): the w x h block at (x, y) of
+ * VRAM (rows stride pixels apart, VRAM_H of them) set to c; nonzero when it
+ * filled it, zero to leave it to the CPU. Asked only for blocks big enough
+ * to repay a transfer's setup, and only for the calling worker's own rows
+ * (nothing else writes them while it waits). The CPU's fill misses the
+ * cache on every line it writes (each is read from PSRAM before it is
+ * overwritten): ~12 cycles a pixel, 2.8 ms for a full-screen clear. */
+typedef int (*SoftFillFn)(u16* vram, int stride, int rows, int x, int y, int w, int h, u16 c);
+SoftFillFn psyz_fill_hook;
+#ifndef SOFT_FILL_MIN_PX
+#define SOFT_FILL_MIN_PX 4096
+#endif
+static inline int soft_fill_hw(int x, int y, int w, int h, u16 c) {
+    return psyz_fill_hook && w * h >= SOFT_FILL_MIN_PX && psyz_fill_hook(vram, VRAM_W, VRAM_H, x, y, w, h, c);
+}
+
 // Flat rectangle (TILE family).
 SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, int abr) {
     int x0 = v->x + st.ox, y0 = v->y + st.oy;
@@ -967,8 +992,14 @@ SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, in
      * store into PSRAM. Writing pairs as one 32-bit store halves the store
      * count and lets the memory bus move a full word per transaction. Output
      * is bit-for-bit what put_flat produced. */
-    if (!semi && !MASK_ACTIVE()) {
-        u16 c = (u16)((v->r >> 3) | ((v->g >> 3) << 5) | ((v->b >> 3) << 10));
+    if (!semi && MASK_FAST()) {
+        u16 c = (u16)((v->r >> 3) | ((v->g >> 3) << 5) | ((v->b >> 3) << 10) | st.mask_or);
+        if (xa <= xb && ya <= yb && soft_fill_hw(xa, ya, xb - xa + 1, yb - ya + 1, c)) {
+#if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
+            psyz_flat_px += (unsigned)((xb - xa + 1) * (yb - ya + 1));
+#endif
+            return;
+        }
         u32 cc = (u32)c | ((u32)c << 16);
         for (int y = ya; y <= yb; y++) {
             u16* p = vram + y * VRAM_W + xa;
@@ -1027,10 +1058,11 @@ typedef struct {
     attr_t ri, gi, bi, rdx, gdx, bdx;
     int r8, g8, b8;
     const u16* lut; // flat modulation: [0..31] r, [32..63] g<<5, [64..95] b<<10
+    u16 mor;        // plain: the mask bit set on every pixel written (0x8000 or 0)
 } TexSpan;
 
-/* plain: no texture window and no mask bit (the row loops; the dispatch
- * handles both) */
+/* plain: no texture window and no mask check, the mask bit set from the
+ * span (the row loops; the dispatch handles all of it from the state) */
 static inline __attribute__((always_inline)) void tex_span_body(
     const Tex* t, const TexSpan* sp, const int bpp, const int gouraud,
     const int semi, const int modulate, const int clamp, const int plain) {
@@ -1050,7 +1082,7 @@ static inline __attribute__((always_inline)) void tex_span_body(
     const attr_t rdx = sp->rdx, gdx = sp->gdx, bdx = sp->bdx;
     const u16* __restrict lut = sp->lut;
     const int mchk = plain ? 0 : st.mask_check;
-    const u16 mor = plain ? 0 : st.mask_or;
+    const u16 mor = plain ? sp->mor : st.mask_or;
     for (int n = sp->n; n > 0; n--, dst++, ui += udx, vi += vdx) {
         const int u = plain ? ATTR_INT(ui) : (ATTR_INT(ui) & umask) | uor;
         const int v = plain ? ATTR_INT(vi) : (ATTR_INT(vi) & vmask) | vor;
@@ -1388,6 +1420,7 @@ typedef struct {
     int r8, g8, b8;
     int clamp; /* gouraud: some vertex colour can modulate past 31 */
     const u16* lut;
+    u16 mor; /* the mask bit set on every pixel (GP0 E6 bit 0) */
 #ifdef SOFT_RASTER_PROF_SPANS
     unsigned* prof; /* rows, pixels */
 #endif
@@ -1423,6 +1456,7 @@ static inline __attribute__((always_inline)) void tex_rows_body(
         sp.g8 = q->g8;
         sp.b8 = q->b8;
         sp.lut = q->lut;
+        sp.mor = q->mor;
         if (gouraud) {
             sp.ri = rrow + (attr_t)xl * q->rdx;
             sp.gi = grow + (attr_t)xl * q->gdx;
@@ -1441,10 +1475,12 @@ static inline __attribute__((always_inline)) void tex_rows_body(
         }
     }
 }
-/* 4bpp, flat-modulated: the 16 palette entries modulated once per palette
- * and colour (mclut), each entry the pixel to write with the texel's STP bit,
- * or 0x10000 for a transparent texel. One load per pixel instead of the
- * palette's and the three channel tables'. Exactly put_texel's pixels. */
+/* 4bpp, flat-modulated: the 16 palette entries modulated once per palette,
+ * colour and mask bit (mclut), each entry the pixel to write (the texel's STP
+ * bit and the mask bit in bit 15), the texel's STP bit again at bit 17 for
+ * the blend, or 0x10000 for a transparent texel. One load per pixel instead
+ * of the palette's and the three channel tables'. Exactly put_texel's
+ * pixels. */
 static inline __attribute__((always_inline)) void tex_span_pre4(
     const Tex* t, const TexSpan* sp, const uint32_t* __restrict mclut, const int semi, const int win) {
     u16* __restrict dst = sp->dst;
@@ -1464,7 +1500,7 @@ static inline __attribute__((always_inline)) void tex_span_pre4(
         if (e & 0x10000) {
             continue;
         }
-        if (semi && (e & 0x8000)) {
+        if (semi && (e & 0x20000)) {
             *dst = blend5551(*dst, e & 0x1F, (e >> 5) & 0x1F, (e >> 10) & 0x1F, abr) | 0x8000;
         } else {
             *dst = (u16)e;
@@ -1535,6 +1571,303 @@ static TexRowsFn const tex_rows_fns[3][2][2][2] = {
 #endif
 int psyz_tex_rows = PSYZ_TEX_ROWS_DEFAULT; /* 0: the per-row dispatch (reference) */
 
+/* ---- gouraud modulation on the ESP32-P4's vector unit (PIE) ----------------
+ *
+ * A textured opaque gouraud triangle's rows in two steps: the texels of a row
+ * fetched as before into a buffer laid out as the row's 16-byte blocks of
+ * VRAM (0 outside the row), then each block shaded in 16-bit lanes and
+ * merged into VRAM, the lanes whose texel is 0 keeping what was there. Per
+ * lane, as the scalar loop:
+ *   r = (t & 0x1F) * R >> 7, g = ((t >> 5) & 0x1F) * G >> 7, likewise b,
+ *   each clamped to 31 where the triangle needs it, then r | g << 5 | b << 10
+ *   | (t & 0x8000), and the mask bit where the GPU sets it (GP0 E6).
+ * Each channel is the texel field in place times (colour << 7), shifted
+ * right 14 (the unit's multiply keeps the 32-bit product), which for green
+ * and blue lands the product already scaled to the field's place: masking
+ * the bits below it is the shift's truncation. An unclamped channel can pass
+ * 31 and spill into the next one, exactly as the scalar OR does.
+ *
+ * The colours' top bytes come from the planes as eight 32-bit sums,
+ * base + j * d, whose upper halves an unzip gathers into one register. The
+ * unit's 32-bit add saturates, and the planes wrap, so the sums are taken
+ * halved: every plane value is a multiple of 4096 (12-bit gradients, see the
+ * setup), so (base >> 1) + (j * d >> 1) never carries out, and its bits
+ * 23..30 are the wrapped sum's top byte.
+ *
+ * The unit's semantics are undocumented: the kernel is used only after it
+ * matched the scalar formula on random lanes once (pie_g_ready).
+ * SOFT_PIE_CHECK (development) also compares every pixel it draws with the
+ * scalar formula and reports the count in Draw_ProfReport.
+ *
+ * Inline asm: GCC itself emits no PIE instructions and never touches q0..q7;
+ * their scalar operands must be x8..x15 (the "cr" constraint). The unit's
+ * state is saved per task by FreeRTOS on first use. */
+#if defined(ESP_PLATFORM) && defined(__riscv_xespv) && !defined(SOFT_RASTER_NO_PIE)
+#define SOFT_PIE 1
+typedef struct {
+    attr_t off[3][2][4]; /* r, g, b: (j * d) >> 1 for the lanes 0..3, then 4..7 */
+    attr_t base[4];      /* r, g, b at the block's first pixel, >> 1 */
+} __attribute__((aligned(16))) PieG;
+static PieG pie_g_c[2];
+/* the constants in the order the kernel takes them: the colour byte in a
+ * halved sum's upper half (bits 7..14); per channel the texel field, its
+ * bound, and (g, b) the bits of its place; the texel's STP bit; the mask bit
+ * set on every pixel (GP0 E6) */
+static const u16 pie_g_k[2][2][12] __attribute__((aligned(16))) = {
+    {{0x7F80, 0x001F, 0xFFFF, 0x03E0, 0xFFFF, 0x07E0, 0x7C00, 0xFFFF, 0xFC00, 0x8000, 0}, /* unclamped */
+     {0x7F80, 0x001F, 0xFFFF, 0x03E0, 0xFFFF, 0x07E0, 0x7C00, 0xFFFF, 0xFC00, 0x8000, 0x8000}},
+    {{0x7F80, 0x001F, 0x001F, 0x03E0, 0x03FF, 0x03E0, 0x7C00, 0x7FFF, 0x7C00, 0x8000, 0}, /* clamped */
+     {0x7F80, 0x001F, 0x001F, 0x03E0, 0x03FF, 0x03E0, 0x7C00, 0x7FFF, 0x7C00, 0x8000, 0x8000}},
+};
+static inline __attribute__((always_inline)) void pie_set_sar(int s) {
+    __asm__ volatile("esp.movx.w.sar %0" : : "cr"(s));
+}
+/* eight lanes: o[j] = the shaded t[j] where t[j] != 0 (t, o 16-byte aligned;
+ * SAR = 14) */
+static inline __attribute__((always_inline)) void pie_g_block(const u16* t, u16* o, const PieG* K,
+                                                              const u16* kc) {
+    const attr_t* pk = &K->off[0][0][0];
+    const attr_t* pb = K->base;
+    __asm__ volatile(
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* 0x7F80 */
+        "esp.vld.128.ip  q0, %[t], 0\n\t"  /* the texels */
+        "esp.vldbc.32.ip q6, %[pb], 4\n\t" /* red: (base + j * d) >> 1 */
+        "esp.vld.128.ip  q1, %[pk], 16\n\t"
+        "esp.vld.128.ip  q2, %[pk], 16\n\t"
+        "esp.vadd.u32    q1, q1, q6\n\t"
+        "esp.vadd.u32    q2, q2, q6\n\t"
+        "esp.vunzip.16   q1, q2\n\t"       /* q2: the sums' upper halves */
+        "esp.andq        q3, q2, q7\n\t"   /* R << 7 */
+        "esp.vldbc.32.ip q6, %[pb], 4\n\t" /* green */
+        "esp.vld.128.ip  q1, %[pk], 16\n\t"
+        "esp.vld.128.ip  q2, %[pk], 16\n\t"
+        "esp.vadd.u32    q1, q1, q6\n\t"
+        "esp.vadd.u32    q2, q2, q6\n\t"
+        "esp.vunzip.16   q1, q2\n\t"
+        "esp.andq        q4, q2, q7\n\t"   /* G << 7 */
+        "esp.vldbc.32.ip q6, %[pb], 4\n\t" /* blue */
+        "esp.vld.128.ip  q1, %[pk], 16\n\t"
+        "esp.vld.128.ip  q2, %[pk], 16\n\t"
+        "esp.vadd.u32    q1, q1, q6\n\t"
+        "esp.vadd.u32    q2, q2, q6\n\t"
+        "esp.vunzip.16   q1, q2\n\t"
+        "esp.andq        q5, q2, q7\n\t"   /* B << 7 */
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* r = min((t & 0x1F) * R >> 7, bound) */
+        "esp.andq        q1, q0, q7\n\t"
+        "esp.vmul.u16    q1, q1, q3\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t"
+        "esp.vmin.u16    q6, q1, q7\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* g: (t & 0x3E0) * G >> 7, to bits 5..10 */
+        "esp.andq        q1, q0, q7\n\t"
+        "esp.vmul.u16    q1, q1, q4\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t"
+        "esp.vmin.u16    q1, q1, q7\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t"
+        "esp.andq        q1, q1, q7\n\t"
+        "esp.orq         q6, q6, q1\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* b: (t & 0x7C00) * B >> 7, to bits 10..15 */
+        "esp.andq        q1, q0, q7\n\t"
+        "esp.vmul.u16    q1, q1, q5\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t"
+        "esp.vmin.u16    q1, q1, q7\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t"
+        "esp.andq        q1, q1, q7\n\t"
+        "esp.orq         q6, q6, q1\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* the texel's STP bit */
+        "esp.andq        q1, q0, q7\n\t"
+        "esp.orq         q6, q6, q1\n\t"
+        "esp.vldbc.16.ip q7, %[pc], 2\n\t" /* the mask bit set */
+        "esp.orq         q6, q6, q7\n\t"
+        "esp.vld.128.ip  q1, %[o], 0\n\t"  /* merge: o ^ ((o ^ new) & ~(t == 0)) */
+        "esp.zero.q      q2\n\t"
+        "esp.vcmp.eq.u16 q2, q0, q2\n\t"
+        "esp.xorq        q3, q6, q1\n\t"
+        "esp.andq        q3, q3, q2\n\t"
+        "esp.xorq        q6, q6, q3\n\t"
+        "esp.vst.128.ip  q6, %[o], 0\n\t"
+        : [t] "+cr"(t), [o] "+cr"(o), [pk] "+cr"(pk), [pb] "+cr"(pb), [pc] "+cr"(kc)
+        :
+        : "memory");
+}
+static inline void pie_g_offsets(PieG* K, attr_t rdx, attr_t gdx, attr_t bdx) {
+    for (int j = 0; j < 4; j++) {
+        K->off[0][0][j] = (rdx * (attr_t)j) >> 1;
+        K->off[0][1][j] = (rdx * (attr_t)(j + 4)) >> 1;
+        K->off[1][0][j] = (gdx * (attr_t)j) >> 1;
+        K->off[1][1][j] = (gdx * (attr_t)(j + 4)) >> 1;
+        K->off[2][0][j] = (bdx * (attr_t)j) >> 1;
+        K->off[2][1][j] = (bdx * (attr_t)(j + 4)) >> 1;
+    }
+}
+/* the scalar loop's pixel, for the check */
+static u16 pie_g_ref(u16 t, attr_t r, attr_t g, attr_t b, int clamp) {
+    int r5 = ((t & 0x1F) * ATTR_INT(r)) >> 7;
+    int g5 = (((t >> 5) & 0x1F) * ATTR_INT(g)) >> 7;
+    int b5 = (((t >> 10) & 0x1F) * ATTR_INT(b)) >> 7;
+    if (clamp) {
+        if (r5 > 31) r5 = 31;
+        if (g5 > 31) g5 = 31;
+        if (b5 > 31) b5 = 31;
+    }
+    return (u16)(r5 | (g5 << 5) | (b5 << 10) | (t & 0x8000));
+}
+static int pie_g_check(void) {
+    PieG* K = &pie_g_c[soft_core()];
+    u16 tb[8] __attribute__((aligned(16)));
+    u16 ob[8] __attribute__((aligned(16)));
+    u16 was[8];
+    uint32_t s = 0x12345678u;
+#define PIE_RND() (s ^= s << 13, s ^= s >> 17, s ^= s << 5, s)
+    pie_set_sar(14);
+    for (int it = 0; it < 50000; it++) {
+        const int clamp = it & 1;
+        attr_t d[3], b[3];
+        for (int c = 0; c < 3; c++) {
+            /* any even values (the planes' are multiples of 4096), wrapping */
+            d[c] = PIE_RND() & ~1u;
+            b[c] = PIE_RND() & ~1u;
+            K->base[c] = b[c] >> 1;
+        }
+        pie_g_offsets(K, d[0], d[1], d[2]);
+        for (int j = 0; j < 8; j++) {
+            const uint32_t x = PIE_RND();
+            tb[j] = (x & 0x30000) ? (u16)x : 0; /* a quarter transparent */
+            ob[j] = was[j] = (u16)(x >> 18);
+        }
+        pie_g_block(tb, ob, K, pie_g_k[clamp][(it >> 1) & 1]);
+        for (int j = 0; j < 8; j++) {
+            const attr_t r = b[0] + d[0] * (attr_t)j, g = b[1] + d[1] * (attr_t)j, bl = b[2] + d[2] * (attr_t)j;
+            const u16 want = tb[j] ? (u16)(pie_g_ref(tb[j], r, g, bl, clamp) | ((it & 2) ? 0x8000 : 0)) : was[j];
+            if (ob[j] != want) {
+                printf("[soft] PIE shading differs (lane %d, texel %04x, rgb %08x %08x %08x, clamp %d): %04x, "
+                       "scalar %04x; scalar it is\n",
+                       j, tb[j], (unsigned)r, (unsigned)g, (unsigned)bl, clamp, ob[j], want);
+                return 0;
+            }
+        }
+    }
+#undef PIE_RND
+    return 1;
+}
+static int pie_g_state = -1; /* -1 unchecked, 0 off, 1 on */
+static inline int pie_g_ready(void) {
+    if (pie_g_state < 0) {
+        pie_g_state = pie_g_check(); /* (both cores may run it once) */
+        if (pie_g_state) printf("[soft] PIE gouraud shading on\n");
+    }
+    return pie_g_state;
+}
+#ifdef SOFT_PIE_CHECK
+unsigned psyz_pie_px, psyz_pie_bad; /* every shaded pixel against the scalar formula */
+#endif
+
+#define PIE_ROW 256 /* pixels a pass (a row's 16-byte blocks) */
+/* A row costs the kernel a setup and its 16-byte blocks whole, however few of
+ * their pixels it covers: shorter rows stay in the scalar loop. Measured on
+ * the board: TPM's rows (8 px on average) are 9% slower all on the kernel and
+ * even with this split; MGS's (18 px) are faster. */
+#define PIE_MIN_ROW 12
+static inline __attribute__((always_inline)) void tex_rows_pie(const Tex* t, const TriRows* q, const int bpp) {
+    PieG* K = &pie_g_c[soft_core()];
+    pie_g_offsets(K, q->rdx, q->gdx, q->bdx);
+    const u16* kc = pie_g_k[q->clamp ? 1 : 0][q->mor ? 1 : 0];
+    pie_set_sar(14);
+    u16 tb[PIE_ROW] __attribute__((aligned(16)));
+    const u16* __restrict page = t->page;
+    const int tbase = t->tbase;
+    const int vshift = TEX_VSHIFT(t);
+    (void)page; (void)tbase; (void)vshift;
+    const u16* __restrict clut = t->clut;
+    const attr_t udx = q->udx, vdx = q->vdx, rdx = q->rdx, gdx = q->gdx, bdx = q->bdx;
+    const attr_t r8 = rdx * 8, g8 = gdx * 8, b8 = bdx * 8;
+    TriEdges e = q->e;
+    attr_t rrow = q->rrow, grow = q->grow, brow = q->brow, urow = q->urow, vrow = q->vrow;
+    for (int y = e.y0; y <= e.y1; y++, rrow += q->rdy, grow += q->gdy, brow += q->bdy,
+             urow += q->udy, vrow += q->vdy) {
+        int xl, xr;
+        if (!tri_row(&e, y, &xl, &xr)) {
+            continue;
+        }
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[0]++;
+        q->prof[1] += (unsigned)(xr - xl);
+#endif
+        u16* row = vram + y * VRAM_W;
+        if (xr - xl < PIE_MIN_ROW) {
+            TexSpan sp;
+            sp.dst = row + xl;
+            sp.n = xr - xl;
+            sp.ui = urow + (attr_t)xl * udx;
+            sp.vi = vrow + (attr_t)xl * vdx;
+            sp.udx = udx;
+            sp.vdx = vdx;
+            sp.ri = rrow + (attr_t)xl * rdx;
+            sp.gi = grow + (attr_t)xl * gdx;
+            sp.bi = brow + (attr_t)xl * bdx;
+            sp.rdx = rdx;
+            sp.gdx = gdx;
+            sp.bdx = bdx;
+            sp.r8 = sp.g8 = sp.b8 = 0;
+            sp.lut = q->lut;
+            sp.mor = q->mor;
+            if (q->clamp) {
+                tex_span_body(t, &sp, bpp, 1, 0, 1, 1, 1);
+            } else {
+                tex_span_body(t, &sp, bpp, 1, 0, 1, 0, 1);
+            }
+            continue;
+        }
+        int x0 = xl & ~7; /* the pass's first block */
+        do {
+            const int xe = xr < x0 + PIE_ROW ? xr : x0 + PIE_ROW;
+            const int nb = (xe - x0 + 7) >> 3;
+            /* the lanes outside the row: 0, kept */
+            ((uint64_t*)tb)[0] = ((uint64_t*)tb)[1] = 0;
+            ((uint64_t*)tb)[2 * nb - 2] = ((uint64_t*)tb)[2 * nb - 1] = 0;
+            attr_t ui = urow + (attr_t)xl * udx, vi = vrow + (attr_t)xl * vdx;
+            for (u16 *p = tb + (xl - x0), *pe = tb + (xe - x0); p < pe; p++, ui += udx, vi += vdx) {
+                const int u = ATTR_INT(ui), v = ATTR_INT(vi);
+                if (bpp == 0) {
+                    const u16 hw = TEX_HW(tbase, page, u >> 2, v);
+                    *p = clut[(hw >> ((u & 3) << 2)) & 0xF];
+                } else if (bpp == 1) {
+                    const u16 hw = TEX_HW(tbase, page, u >> 1, v);
+                    *p = clut[(hw >> ((u & 1) << 3)) & 0xFF];
+                } else {
+                    *p = TEX_HW(tbase, page, u, v);
+                }
+            }
+            attr_t rb = rrow + (attr_t)x0 * rdx, gb = grow + (attr_t)x0 * gdx, bb = brow + (attr_t)x0 * bdx;
+            for (int k = 0; k < nb; k++, rb += r8, gb += g8, bb += b8) {
+                K->base[0] = rb >> 1;
+                K->base[1] = gb >> 1;
+                K->base[2] = bb >> 1;
+                pie_g_block(tb + 8 * k, row + x0 + 8 * k, K, kc);
+            }
+#ifdef SOFT_PIE_CHECK
+            for (int x = xl; x < xe; x++) {
+                const u16 tx = tb[x - x0];
+                if (tx) {
+                    const u16 want = pie_g_ref(tx, rrow + (attr_t)x * rdx, grow + (attr_t)x * gdx,
+                                               brow + (attr_t)x * bdx, q->clamp) | q->mor;
+                    psyz_pie_px++;
+                    if (row[x] != want && psyz_pie_bad++ < 8) {
+                        printf("[soft] PIE pixel %d,%d: %04x, scalar %04x (texel %04x)\n", x, y, row[x], want, tx);
+                    }
+                }
+            }
+#endif
+            x0 += PIE_ROW;
+            xl = x0;
+        } while (x0 < xr);
+    }
+}
+SOFT_SPAN_IRAM static void tex_rows_pie_0(const Tex* t, const TriRows* q) { tex_rows_pie(t, q, 0); }
+SOFT_SPAN_IRAM static void tex_rows_pie_1(const Tex* t, const TriRows* q) { tex_rows_pie(t, q, 1); }
+SOFT_SPAN_IRAM static void tex_rows_pie_2(const Tex* t, const TriRows* q) { tex_rows_pie(t, q, 2); }
+static TexRowsFn const tex_rows_pie_fns[3] = {tex_rows_pie_0, tex_rows_pie_1, tex_rows_pie_2};
+#endif
+
 // Fast path for the dominant WRP case: opaque untextured spans (the big
 // gouraud background quads). The inner loop steps only RGB and writes pixel
 // pairs with 32-bit stores; pixels are those of the generic loop.
@@ -1544,6 +1877,7 @@ __attribute__((noinline)) SOFT_RASTER_IRAM static void tri_flat_rows(const TriRo
     const attr_t rdx = q->rdx, gdx = q->gdx, bdx = q->bdx;
     const attr_t fr = gouraud ? 0 : (attr_t)q->r8 << 24, fg = gouraud ? 0 : (attr_t)q->g8 << 24,
                  fb = gouraud ? 0 : (attr_t)q->b8 << 24;
+    const u16 mor = q->mor;
     for (int y = e.y0; y <= e.y1; y++, rrow += q->rdy, grow += q->gdy, brow += q->bdy) {
         int xl, xr;
         if (!tri_row(&e, y, &xl, &xr)) {
@@ -1557,7 +1891,7 @@ __attribute__((noinline)) SOFT_RASTER_IRAM static void tri_flat_rows(const TriRo
 #ifdef SOFT_RASTER_PROF_SPANS
         q->prof[1] += (unsigned)n;
 #endif
-#define SPAN_PIX() (u16)((ri >> 27) | ((gi >> 27) << 5) | ((bi >> 27) << 10))
+#define SPAN_PIX() (u16)((ri >> 27) | ((gi >> 27) << 5) | ((bi >> 27) << 10) | mor)
         if (((uintptr_t)p & 2) && n) {
             *p++ = SPAN_PIX();
             ri += rdx; gi += gdx; bi += bdx;
@@ -1906,18 +2240,20 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     q.r8 = a->r; q.g8 = a->g; q.b8 = a->b;
     q.clamp = clamp;
     q.lut = mod_lut;
+    q.mor = S->mask_or;
 #ifdef SOFT_RASTER_PROF_SPANS
     q.prof = prof_acc;
 #endif
     const int win = textured && (t.umask != 0xFF || t.vmask != 0xFF || (t.uor | t.vor));
     const int pre4 = textured && t.bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1;
-    if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4 && !(S->mask_or | S->mask_check) &&
+    if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4 && !S->mask_check &&
         (!win || pre4)) {
         const int bpp = t.bpp > 2 ? 2 : t.bpp;
         if (pre4) {
             uint32_t* mc = mclut_c[cid];
             unsigned* key = mclut_key_c[cid];
-            const unsigned ck = (unsigned)a->r | ((unsigned)a->g << 8) | ((unsigned)a->b << 16);
+            const unsigned ck = (unsigned)a->r | ((unsigned)a->g << 8) | ((unsigned)a->b << 16) |
+                                ((unsigned)S->mask_or << 9);
             const unsigned mgen = GEN_LOAD(mclut_gen);
             if (key[0] != mgen || key[1] != clut || key[2] != ck) {
                 key[0] = mgen;
@@ -1927,7 +2263,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
                     const u16 texel = t.clut[i];
                     mc[i] = texel == 0 ? 0x10000u
                                        : (uint32_t)(mod_lut[texel & 0x1F] | mod_lut[32 + ((texel >> 5) & 0x1F)] |
-                                                    mod_lut[64 + ((texel >> 10) & 0x1F)] | (texel & 0x8000));
+                                                    mod_lut[64 + ((texel >> 10) & 0x1F)] | (texel & 0x8000) |
+                                                    S->mask_or) |
+                                             ((uint32_t)(texel & 0x8000) << 2);
                 }
             }
             q.lut = (const u16*)mc;
@@ -1935,12 +2273,19 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             PCASE_ADD(32 | (semi ? 2 : 0) | 1);
             return;
         }
+#ifdef SOFT_PIE
+        if (gouraud && !semi && psyz_tex_rows == 1 && !((uintptr_t)vram & 15) && pie_g_ready()) {
+            tex_rows_pie_fns[bpp](&t, &q);
+            PCASE_ADD((bpp << 3) | 4 | 1);
+            return;
+        }
+#endif
         tex_rows_fns[bpp][gouraud ? 1 : 0][semi ? 1 : 0][tex_mode ? 1 : 0](&t, &q);
         PCASE_ADD((bpp << 3) | (gouraud ? 4 : 0) | (semi ? 2 : 0) | (gouraud || tex_mode ? 1 : 0));
         return;
     }
     /* the rest out of line, so this function's code is the hot path */
-    if (!textured && !semi && !(S->mask_or | S->mask_check)) {
+    if (!textured && !semi && !S->mask_check && (!S->mask_or || psyz_tex_rows)) {
         tri_flat_rows(&q, gouraud);
         PSLOT_ADD(PSLOT_FLAT, pl_t0, prof_acc[1]);
         return;
@@ -2008,6 +2353,29 @@ static void soft_clear_image(const PS1_RECT* rect, u8 r, u8 g, u8 b) {
     u16 c = (u16)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
     int w = vram_clamp_w(rect, "clear"), h = vram_clamp_h(rect);
     tex_mark_dirty(rect->x, rect->y, rect->x + w - 1, rect->y + h - 1);
+    if (psyz_fill_hook && w > 0 && h > 0 && rect->x >= 0 && rect->x + w <= VRAM_W) {
+        /* the platform's block fill, for this worker's rows: the rect's rows
+         * run from y to the bottom of VRAM, then wrap to the top */
+        const int y0 = rect->y & (VRAM_H - 1);
+        const int n0 = h < VRAM_H - y0 ? h : VRAM_H - y0;
+        const int runs[2][2] = {{y0, y0 + n0 - 1}, {0, h - n0 - 1}};
+        int left = 0; /* rows the hook declined */
+        for (int k = 0; k < 2; k++) {
+            const int ya = runs[k][0] > st.band_y0 ? runs[k][0] : st.band_y0;
+            const int yb = runs[k][1] < st.band_y1 ? runs[k][1] : st.band_y1;
+            if (ya > yb) {
+                continue;
+            }
+            if (soft_fill_hw(rect->x, ya, w, yb - ya + 1, c)) {
+                PSLOT_PX(PSLOT_FILL, w * (yb - ya + 1));
+            } else {
+                left = 1;
+            }
+        }
+        if (!left) {
+            return;
+        }
+    }
     for (int y = 0; y < h; y++) {
         int yy = (rect->y + y) & (VRAM_H - 1);
         if (yy < st.band_y0 || yy > st.band_y1) {
@@ -2469,6 +2837,9 @@ void Draw_ProfReport(const char* tag, unsigned cy_per_ms) {
                                                      "  setup: area/clip", "  setup: tex_from", "  setup: edges",
                                                      "  setup: mod table", "  setup: gradients"};
     Draw_ProfCollect();
+#ifdef SOFT_PIE_CHECK
+    printf("[rprof] PIE check: %u pixels, %u differ from the scalar formula\n", psyz_pie_px, psyz_pie_bad);
+#endif
     const unsigned long long* cy = prof_tot;
     const unsigned long long* px = prof_tot + 64;
     const unsigned long long* rows = prof_tot + 128;
