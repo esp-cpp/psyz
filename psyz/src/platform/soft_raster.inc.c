@@ -1514,6 +1514,100 @@ static TexRowsFn const tex_rows_fns[3][2][2][2] = {
 #endif
 int psyz_tex_rows = PSYZ_TEX_ROWS_DEFAULT; /* 0: the per-row dispatch (reference) */
 
+// Fast path for the dominant WRP case: opaque untextured spans (the big
+// gouraud background quads). The inner loop steps only RGB and writes pixel
+// pairs with 32-bit stores; pixels are those of the generic loop.
+__attribute__((noinline)) SOFT_RASTER_IRAM static void tri_flat_rows(const TriRows* q, int gouraud) {
+    TriEdges e = q->e;
+    attr_t rrow = q->rrow, grow = q->grow, brow = q->brow;
+    const attr_t rdx = q->rdx, gdx = q->gdx, bdx = q->bdx;
+    const attr_t fr = gouraud ? 0 : (attr_t)q->r8 << 24, fg = gouraud ? 0 : (attr_t)q->g8 << 24,
+                 fb = gouraud ? 0 : (attr_t)q->b8 << 24;
+    for (int y = e.y0; y <= e.y1; y++, rrow += q->rdy, grow += q->gdy, brow += q->bdy) {
+        int xl, xr;
+        if (!tri_row(&e, y, &xl, &xr)) {
+            continue;
+        }
+        attr_t ri = gouraud ? rrow + (attr_t)xl * rdx : fr;
+        attr_t gi = gouraud ? grow + (attr_t)xl * gdx : fg;
+        attr_t bi = gouraud ? brow + (attr_t)xl * bdx : fb;
+        u16* p = vram + y * VRAM_W + xl;
+        int n = xr - xl;
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[1] += (unsigned)n;
+#endif
+#define SPAN_PIX() (u16)((ri >> 27) | ((gi >> 27) << 5) | ((bi >> 27) << 10))
+        if (((uintptr_t)p & 2) && n) {
+            *p++ = SPAN_PIX();
+            ri += rdx; gi += gdx; bi += bdx;
+            n--;
+        }
+        u32* p2 = (u32*)p;
+        while (n >= 2) {
+            u16 lo = SPAN_PIX();
+            ri += rdx; gi += gdx; bi += bdx;
+            u16 hi = SPAN_PIX();
+            ri += rdx; gi += gdx; bi += bdx;
+            *p2++ = (u32)lo | ((u32)hi << 16);
+            n -= 2;
+        }
+        if (n) {
+            *(u16*)p2 = SPAN_PIX();
+        }
+#undef SPAN_PIX
+    }
+}
+// Generic loop: the reference the specialised paths match.
+__attribute__((noinline)) static void tri_generic_rows(const Tex* t, const TriRows* q, int textured,
+                                                       int gouraud, int semi, int tex_mode, int cid) {
+    TriEdges e = q->e;
+    attr_t rrow = q->rrow, grow = q->grow, brow = q->brow, urow = q->urow, vrow = q->vrow;
+    const attr_t rdx = q->rdx, gdx = q->gdx, bdx = q->bdx, udx = q->udx, vdx = q->vdx;
+    for (int y = e.y0; y <= e.y1; y++, rrow += q->rdy, grow += q->gdy, brow += q->bdy,
+             urow += q->udy, vrow += q->vdy) {
+        int xl, xr;
+        if (!tri_row(&e, y, &xl, &xr)) {
+            continue;
+        }
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[1] += (unsigned)(xr - xl);
+#endif
+        attr_t ri = rrow + (attr_t)xl * rdx;
+        attr_t gi = grow + (attr_t)xl * gdx;
+        attr_t bi = brow + (attr_t)xl * bdx;
+        attr_t ui = urow + (attr_t)xl * udx;
+        attr_t vi = vrow + (attr_t)xl * vdx;
+        u16* row = vram + y * VRAM_W;
+        if (textured) {
+            TexSpan sp = {row + xl, xr - xl, ui, vi, udx, vdx,
+                          ri, gi, bi, rdx, gdx, bdx, q->r8, q->g8, q->b8, q->lut};
+#ifdef SOFT_RASTER_PROF_SPANS
+            const uint32_t sp0 = esp_cpu_get_cycle_count();
+            tex_span_dispatch(t, &sp, gouraud, semi, tex_mode, q->clamp);
+            psyz_prof_span_cy += esp_cpu_get_cycle_count() - sp0;
+            psyz_prof_rows++;
+            psyz_prof_px += (unsigned)sp.n;
+#else
+            tex_span_dispatch(t, &sp, gouraud, semi, tex_mode, q->clamp);
+#if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
+            psyz_prof_rows++;
+            psyz_prof_px += (unsigned)sp.n;
+#endif
+#endif
+            continue;
+        }
+        for (int x = xl; x < xr; x++, ri += rdx, gi += gdx, bi += bdx) {
+            int r8 = q->r8, g8 = q->g8, b8 = q->b8;
+            if (gouraud) {
+                r8 = ATTR_INT(ri);
+                g8 = ATTR_INT(gi);
+                b8 = ATTR_INT(bi);
+            }
+            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage_c[cid] >> 5) & 3);
+        }
+    }
+}
+
 SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, int textured,
                        u16 tpage, u16 clut, int semi, int gouraud) {
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
@@ -1774,21 +1868,21 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #endif
     /* the row loops draw without the mask bit, and only the pre-modulated
      * palette's handles a texture window; the rest take the per-row dispatch */
+    TriRows q;
+    q.e = e;
+    q.urow = urow; q.vrow = vrow; q.rrow = rrow; q.grow = grow; q.brow = brow;
+    q.udx = udx; q.udy = udy; q.vdx = vdx; q.vdy = vdy;
+    q.rdx = rdx; q.rdy = rdy; q.gdx = gdx; q.gdy = gdy; q.bdx = bdx; q.bdy = bdy;
+    q.r8 = a->r; q.g8 = a->g; q.b8 = a->b;
+    q.clamp = clamp;
+    q.lut = mod_lut;
+#ifdef SOFT_RASTER_PROF_SPANS
+    q.prof = prof_acc;
+#endif
     const int win = textured && (t.umask != 0xFF || t.vmask != 0xFF || (t.uor | t.vor));
     const int pre4 = textured && t.bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1;
     if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4 && !(S->mask_or | S->mask_check) &&
         (!win || pre4)) {
-        TriRows q;
-        q.e = e;
-        q.urow = urow; q.vrow = vrow; q.rrow = rrow; q.grow = grow; q.brow = brow;
-        q.udx = udx; q.udy = udy; q.vdx = vdx; q.vdy = vdy;
-        q.rdx = rdx; q.rdy = rdy; q.gdx = gdx; q.gdy = gdy; q.bdx = bdx; q.bdy = bdy;
-        q.r8 = a->r; q.g8 = a->g; q.b8 = a->b;
-        q.clamp = clamp;
-        q.lut = mod_lut;
-#ifdef SOFT_RASTER_PROF_SPANS
-        q.prof = prof_acc;
-#endif
         const int bpp = t.bpp > 2 ? 2 : t.bpp;
         if (pre4) {
             uint32_t* mc = mclut_c[cid];
@@ -1814,93 +1908,13 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         PCASE_ADD((bpp << 3) | (gouraud ? 4 : 0) | (semi ? 2 : 0) | (gouraud || tex_mode ? 1 : 0));
         return;
     }
-    // Fast path for the dominant WRP case: opaque untextured spans (the big
-    // gouraud background quads). The inner loop steps only RGB and writes
-    // pixel pairs with 32-bit stores; pixels are those of the generic loop.
+    /* the rest out of line, so this function's code is the hot path */
     if (!textured && !semi && !(S->mask_or | S->mask_check)) {
-        const attr_t fr = gouraud ? 0 : (attr_t)a->r << 24, fg = gouraud ? 0 : (attr_t)a->g << 24,
-                     fb = gouraud ? 0 : (attr_t)a->b << 24;
-        for (int y = e.y0; y <= e.y1; y++, rrow += rdy, grow += gdy, brow += bdy) {
-            int xl, xr;
-            if (!tri_row(&e, y, &xl, &xr)) {
-                continue;
-            }
-            attr_t ri = gouraud ? rrow + (attr_t)xl * rdx : fr;
-            attr_t gi = gouraud ? grow + (attr_t)xl * gdx : fg;
-            attr_t bi = gouraud ? brow + (attr_t)xl * bdx : fb;
-            u16* p = vram + y * VRAM_W + xl;
-            int n = xr - xl;
-#ifdef SOFT_RASTER_PROF_SPANS
-            prof_acc[1] += (unsigned)n;
-#endif
-#define SPAN_PIX() (u16)((ri >> 27) | ((gi >> 27) << 5) | ((bi >> 27) << 10))
-            if (((uintptr_t)p & 2) && n) {
-                *p++ = SPAN_PIX();
-                ri += rdx; gi += gdx; bi += bdx;
-                n--;
-            }
-            u32* p2 = (u32*)p;
-            while (n >= 2) {
-                u16 lo = SPAN_PIX();
-                ri += rdx; gi += gdx; bi += bdx;
-                u16 hi = SPAN_PIX();
-                ri += rdx; gi += gdx; bi += bdx;
-                *p2++ = (u32)lo | ((u32)hi << 16);
-                n -= 2;
-            }
-            if (n) {
-                *(u16*)p2 = SPAN_PIX();
-            }
-#undef SPAN_PIX
-        }
+        tri_flat_rows(&q, gouraud);
         PSLOT_ADD(PSLOT_FLAT, pl_t0, prof_acc[1]);
         return;
     }
-
-    // Generic loop: the reference the specialised paths above match.
-    for (int y = e.y0; y <= e.y1; y++, rrow += rdy, grow += gdy, brow += bdy,
-             urow += udy, vrow += vdy) {
-        int xl, xr;
-        if (!tri_row(&e, y, &xl, &xr)) {
-            continue;
-        }
-#ifdef SOFT_RASTER_PROF_SPANS
-        prof_acc[1] += (unsigned)(xr - xl);
-#endif
-        attr_t ri = rrow + (attr_t)xl * rdx;
-        attr_t gi = grow + (attr_t)xl * gdx;
-        attr_t bi = brow + (attr_t)xl * bdx;
-        attr_t ui = urow + (attr_t)xl * udx;
-        attr_t vi = vrow + (attr_t)xl * vdx;
-        u16* row = vram + y * VRAM_W;
-        if (textured) {
-            TexSpan sp = {row + xl, xr - xl, ui, vi, udx, vdx,
-                          ri, gi, bi, rdx, gdx, bdx, a->r, a->g, a->b, mod_lut};
-#ifdef SOFT_RASTER_PROF_SPANS
-            const uint32_t sp0 = esp_cpu_get_cycle_count();
-            tex_span_dispatch(&t, &sp, gouraud, semi, tex_mode, clamp);
-            psyz_prof_span_cy += esp_cpu_get_cycle_count() - sp0;
-            psyz_prof_rows++;
-            psyz_prof_px += (unsigned)sp.n;
-#else
-            tex_span_dispatch(&t, &sp, gouraud, semi, tex_mode, clamp);
-#if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
-            psyz_prof_rows++;
-            psyz_prof_px += (unsigned)sp.n;
-#endif
-#endif
-            continue;
-        }
-        for (int x = xl; x < xr; x++, ri += rdx, gi += gdx, bi += bdx) {
-            int r8 = a->r, g8 = a->g, b8 = a->b;
-            if (gouraud) {
-                r8 = ATTR_INT(ri);
-                g8 = ATTR_INT(gi);
-                b8 = ATTR_INT(bi);
-            }
-            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage_c[cid] >> 5) & 3);
-        }
-    }
+    tri_generic_rows(&t, &q, textured, gouraud, semi, tex_mode, cid);
     PSLOT_ADD(textured ? PSLOT_TEX_GEN : PSLOT_FLAT_GEN, pl_t0, prof_acc[1]);
 }
 
