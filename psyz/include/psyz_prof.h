@@ -13,6 +13,12 @@ typedef struct {
     /* textured spans by (clamp << 5 | bpp << 3 | gouraud << 2 | semi << 1 | modulate),
      * filled only when the rasterizer is built with SOFT_RASTER_PROF_SPANS */
     unsigned case_cy[64], case_px[64], case_rows[64];
+    /* SOFT_RASTER_PROF_SPANS, the drawing loops: textured triangles' row
+     * loops by case (index as above, bit 5 the 4bpp pre-modulated palette
+     * loop instead of clamp), and the rest by slot (Draw_ProfReport) */
+    unsigned case_n[64];
+    unsigned slot_cy[16], slot_px[16], slot_n[16];
+    unsigned slot_in[16], case_in[64]; /* instructions retired, beside the cycles */
 } __attribute__((aligned(64))) PsyzProf;
 extern PsyzProf psyz_prof_c[2];
 #endif

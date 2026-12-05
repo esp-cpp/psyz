@@ -99,16 +99,54 @@ static int queue_has_move;        /* a VRAM-to-VRAM move or read: one worker onl
 extern int psyz_fb_texture_seen;  /* soft_raster: a frame-buffer texture was sampled */
 static int fb_texture_frames;     /* ... keep to one worker for a few frames */
 unsigned psyz_prof_single_batches, psyz_prof_dual_batches;
-/* Where the bands split: adapted after every dual batch from the two workers'
- * wall times (core 0's includes the game preempting it) so the cores finish
- * together. Start biased to core 1 since core 0 runs the game too. */
-static int raster_split_row = 136;
-static int batch_split_row;       /* the split the batch in flight uses */
 static unsigned exec_us_c[2];     /* wall time of each worker's last run */
-unsigned psyz_prof_exeq0_us;      /* core 0 worker time, for the telemetry */
-int psyz_raster_split_row;        /* telemetry copy */
+unsigned psyz_prof_exeq0_us;      /* the helper's time in bands, for the telemetry */
+int psyz_raster_split_row;        /* telemetry: the helper's share of the bands (%) */
 static int psyz_exec_queue(u_long* queue_buf, int queue_len, int y0, int y1);
 static void psyz_launch(u_long* buf, int len, int workers);
+static void psyz_lead_exec(u_long* queue_buf, int queue_len);
+/* the drawing in bands: see psyz_lead_exec */
+#define SEG_MAX 4096
+#define SEG_SOLO 8          /* fewer primitives: the lead alone */
+#define BAND_SHIFT 5        /* bands of 32 rows, a mask bit each */
+#define HELPER_PRIO 4       /* below the mts threads (5) */
+#define HELPER_BOOST_PRIO 6 /* above them, below the audio pump (7) */
+typedef struct {
+    int x0, y0, x1, y1; /* inclusive; empty when x0 > x1 */
+} SegBox;
+typedef struct {
+    u_long e1, e5, e6;
+    int ax0, ay0, ax1, ay1;
+} SegState;
+typedef struct {
+    uint32_t off, bits; /* the command's word offset in the batch; its bands */
+} SegEnt;
+static SegEnt* seg_ent; /* SEG_MAX of them, from the heap at the worker's start */
+static int seg_cnt, seg_prims;
+static uint32_t seg_mask;  /* the bands the segment's entries touch */
+static SegState seg_s0;    /* the drawing state it starts from */
+/* VRAM the segment writes / reads (textures, CLUTs), as a few boxes: one
+ * box around everything would join the textures to the frame buffer */
+#define SEG_BOXES 8
+typedef struct {
+    int n;
+    SegBox b[SEG_BOXES];
+} SegBoxes;
+static SegBoxes seg_wr, seg_rd;
+static const u_long* seg_buf; /* the batch the entries are in */
+static int seg_len;
+/* what the commands parsed so far leave the rasterizer in (Draw_Reset's) */
+static SegState ds = {0, 0, 0, 0, 0, VRAM_W - 1, VRAM_H - 1};
+/* the hand-out: (generation << 16) | (bands left: [lo, hi) of seg_list) */
+static volatile uint32_t seg_claim, seg_done;
+static uint32_t seg_gen;
+static uint8_t seg_list[32];
+unsigned psyz_seg_count, psyz_seg_hazards, psyz_seg_self, psyz_seg_bands[2];
+unsigned long long psyz_seg_wait_us;
+static void psyz_helper_loop(void);
+#ifdef PSYZ_BAND_CHECK
+static void psyz_band_check(u_long* buf, int len);
+#endif
 static void rec_append(const u_long* w, int n);
 #include <stdio.h>
 #include <string.h>
@@ -167,63 +205,21 @@ int Psyz_GpuExeque() {
     return 0;
 }
 
-/* Rendezvous of the two workers before a primitive that samples the frame
- * buffer (see Psyz_GpuFeedbackCheck). Both execute the same stream, so both
- * arrive once per such primitive. A worker alone in its batch returns at
- * once. */
-static volatile int bar_count;
-static volatile unsigned bar_gen;
-void Psyz_GpuBarrier(void) {
-    if (exec_workers != 2) {
-        return;
-    }
-    const unsigned gen = bar_gen;
-    if (__atomic_add_fetch(&bar_count, 1, __ATOMIC_SEQ_CST) == 2) {
-        bar_count = 0;
-        __atomic_store_n(&bar_gen, gen + 1, __ATOMIC_RELEASE);
-    } else {
-        extern long long esp_timer_get_time(void);
-        const long long t0 = esp_timer_get_time();
-        while (__atomic_load_n(&bar_gen, __ATOMIC_ACQUIRE) == gen) {
-            if (esp_timer_get_time() - t0 > 500000) {
-                static int warned;
-                if (!warned) {
-                    warned = 1;
-                    printf("[gpu] feedback barrier: partner never arrived\n");
-                }
-                bar_count = 0;
-                break;
-            }
-        }
-    }
-}
+/* soft_raster's rendezvous before a primitive that samples the frame buffer:
+ * nothing to wait for -- the lead orders such primitives in its segments */
+void Psyz_GpuBarrier(void) {}
 
-/* start the workers on a batch; the caller has waited for the previous one */
+/* start the lead on a batch (workers 2: in bands with the helper; 1: alone,
+ * as one worker); the caller has waited for the previous one */
 static void psyz_launch(u_long* buf, int len, int workers) {
     exec_buf = buf;
     exec_len = len;
-    exec_workers = workers;
-    if (exec_workers == 2) {
-        /* rebalance on the previous dual batch's times, a few rows at a time */
-        if (exec_us_c[1] > exec_us_c[0] + 1000u && raster_split_row > 48) {
-            raster_split_row -= 4;
-        } else if (exec_us_c[0] > exec_us_c[1] + 1000u && raster_split_row < 208) {
-            raster_split_row += 4;
-        }
-        exec_us_c[0] = exec_us_c[1] = 0;
-    }
-    batch_split_row = raster_split_row;
-    psyz_raster_split_row = raster_split_row;
-    if (exec_workers == 2) {
-        psyz_prof_dual_batches++;
-    } else {
+    exec_workers = (workers == 2 && raster_task0) ? 2 : 1;
+    if (exec_workers == 1) {
         psyz_prof_single_batches++;
     }
-    raster_busy = exec_workers;
+    raster_busy = 1;
     xTaskNotifyGive(raster_task);
-    if (exec_workers == 2) {
-        xTaskNotifyGive(raster_task0);
-    }
 }
 
 /* --- frame recording and replay benchmark ------------------------------
@@ -382,8 +378,9 @@ static void psyz_replay_bench(void) {
          * card for inspection. */
         extern int psyz_edge_dda, psyz_grad_float, psyz_mip_enable;
         static const char* const names[5] = {"reference", "float gradients", "dda edges",
-                                             "two workers", "two workers + mips"};
+                                             "two workers", "one worker (float + dda)"};
         u16* ref = heap_caps_malloc(640u * 256u * 2u, MALLOC_CAP_SPIRAM);
+        u16* two = heap_caps_malloc(640u * 256u * 2u, MALLOC_CAP_SPIRAM);
         for (int m = 0; m < 5 && ref; m++) {
             f = fopen("/sdcard/mgs_vram.bin", "rb");
             if (!f) {
@@ -394,7 +391,7 @@ static void psyz_replay_bench(void) {
             Draw_FlushCaches();
             psyz_grad_float = (m == 1 || m >= 3);
             psyz_edge_dda = (m == 2 || m >= 3);
-            psyz_mip_enable = (m == 4);
+            psyz_mip_enable = 0;
             {
                 extern int psyz_grad_check;
                 psyz_grad_check = (m == 1) ? 12 : 0;
@@ -403,7 +400,7 @@ static void psyz_replay_bench(void) {
                 int off = 0;
                 for (int b = 0; b < h.nb; b++) {
                     psyz_wait_raster();
-                    psyz_launch(w + off, h.len[b], (m >= 3 && raster_task0) ? 2 : 1);
+                    psyz_launch(w + off, h.len[b], (m == 3 && raster_task0) ? 2 : 1);
                     off += h.len[b];
                 }
                 psyz_wait_raster();
@@ -433,6 +430,21 @@ static void psyz_replay_bench(void) {
                 }
                 printf("[cmp] %s: %u pixels differ from the reference (max channel diff %u)\n",
                        names[m], diff, maxd);
+                if (two && m >= 3) {
+                    unsigned d2 = 0;
+                    for (unsigned y = 0; y < 256; y++) {
+                        for (unsigned x = 0; x < 640; x++) {
+                            if (m == 3) {
+                                two[y * 640u + x] = g_RawVram[y * 1024u + x];
+                            } else if (two[y * 640u + x] != g_RawVram[y * 1024u + x]) {
+                                d2++;
+                            }
+                        }
+                    }
+                    if (m == 4) {
+                        printf("[cmp] two workers against one worker, the same arithmetic: %u pixels differ\n", d2);
+                    }
+                }
                 snprintf(path, sizeof path, "/sdcard/mgs_cmp_%d.bin", m);
                 f = fopen(path, "wb");
                 if (f) {
@@ -444,6 +456,7 @@ static void psyz_replay_bench(void) {
             }
         }
         free(ref);
+        free(two);
         psyz_grad_float = 1;
         psyz_edge_dda = 1;
         psyz_mip_enable = 0;
@@ -461,6 +474,12 @@ static void psyz_replay_bench(void) {
         long long tsum = 0;
         int counted = 0;
         for (int it = 0; it < iters; it++) {
+#ifdef SOFT_RASTER_PROF_SPANS
+            if (it == iters / 2) {
+                void Draw_ProfReset(void);
+                Draw_ProfReset();
+            }
+#endif
             const long long t0 = esp_timer_get_time();
             int off = 0;
             for (int b = 0; b < h.nb; b++) {
@@ -477,7 +496,16 @@ static void psyz_replay_bench(void) {
         }
         printf("[bench] frame replay, %d batches %d words: %s %lld us/frame, split %d\n", h.nb,
                h.total, mode == 0 ? "two workers" : mode == 1 ? "two workers, mips on" : "single worker",
-               tsum / counted, raster_split_row);
+               tsum / counted, psyz_raster_split_row);
+#ifdef SOFT_RASTER_PROF_SPANS
+        {
+            void Draw_ProfReport(const char* tag, unsigned cy_per_ms);
+            char tag[64];
+            snprintf(tag, sizeof tag, "MGS replay x%d, %s", counted,
+                     mode == 0 ? "two workers" : mode == 1 ? "two workers, mips on" : "one worker");
+            Draw_ProfReport(tag, 360000);
+        }
+#endif
         psyz_mip_enable = 0;
     }
     free(w);
@@ -502,16 +530,22 @@ static int Psyz_GpuPoll(void) {
 
 static void psyz_raster_task(void* arg) {
     const int core = (int)(intptr_t)arg;
+    if (core == 0) {
+        psyz_helper_loop(); /* (does not return) */
+    }
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!raster_busy) {
             continue; /* a stray wake: nothing was handed over */
         }
-        if (core == 1) {
-            psyz_exec_queue(exec_buf, exec_len, 0,
-                            exec_workers == 2 ? batch_split_row - 1 : VRAM_H - 1);
+        if (exec_workers == 2) {
+#ifdef PSYZ_BAND_CHECK
+            psyz_band_check(exec_buf, exec_len);
+#else
+            psyz_lead_exec(exec_buf, exec_len);
+#endif
         } else {
-            psyz_exec_queue(exec_buf, exec_len, batch_split_row, VRAM_H - 1);
+            psyz_exec_queue(exec_buf, exec_len, 0, VRAM_H - 1);
         }
         if (__atomic_sub_fetch(&raster_busy, 1, __ATOMIC_SEQ_CST) == 0) {
             xSemaphoreGive(raster_done);
@@ -542,16 +576,21 @@ void Psyz_GpuWorkerStart(void) {
         printf("[gpu] no raster worker: drawing stays on the game core\n");
         return;
     }
-    /* the second worker: below the game threads (5) so it only takes the
-     * time core 0 would otherwise idle while the game waits for the frame */
-    if (xTaskCreatePinnedToCoreWithCaps(psyz_raster_task, "psyz_raster0", 8192,
-                                        (void*)0, 4, &raster_task0, 0,
+    if (!seg_ent) {
+        seg_ent = heap_caps_malloc(SEG_MAX * sizeof *seg_ent, MALLOC_CAP_SPIRAM);
+    }
+    /* the helper: below the game threads (5) so it only takes the time core
+     * 0 would otherwise idle while the game waits for the frame (the lead
+     * lifts it for a band it waits on) */
+    if (!seg_ent ||
+        xTaskCreatePinnedToCoreWithCaps(psyz_raster_task, "psyz_raster0", 8192,
+                                        (void*)0, HELPER_PRIO, &raster_task0, 0,
                                         MALLOC_CAP_SPIRAM) != pdPASS) {
         raster_task0 = NULL;
         printf("[gpu] no second raster worker: core 1 draws everything\n");
     }
-    printf("[gpu] raster workers on both cores (prio 4), split starts at row %d, %d-word queues x2\n",
-           raster_split_row, QUEUE_CAP);
+    printf("[gpu] raster lead on core 1, helper on core 0 (prio 4): bands of %d rows, %d-word queues x2\n",
+           1 << BAND_SHIFT, QUEUE_CAP);
     psyz_replay_bench();
 }
 
@@ -563,6 +602,7 @@ void Psyz_GpuSnapshotSetup(void) {
     Mgs_SnapshotPreserve(&raster_task, sizeof raster_task);
     Mgs_SnapshotPreserve(&raster_task0, sizeof raster_task0);
     Mgs_SnapshotPreserve(&raster_done, sizeof raster_done);
+    Mgs_SnapshotPreserve(&seg_ent, sizeof seg_ent);
     Mgs_SnapshotPreserve(Draw_ClutCacheSlot(), 2 * sizeof(void*));
     {
         void** Draw_TiledSlot(void);
@@ -578,6 +618,8 @@ void Psyz_GpuSnapshotSetup(void) {
 }
 void Psyz_GpuAfterRestore(void) {
     raster_busy = 0;
+    seg_cnt = 0;
+    __atomic_store_n(&seg_claim, seg_gen << 16, __ATOMIC_RELEASE);
     enqueue_in_progress = 0;
     queue_len = 0;
     fill_idx = 0;
@@ -599,6 +641,8 @@ void Psyz_GpuWorkerStop(void) {
     vSemaphoreDelete(raster_done);
     raster_done = NULL;
     raster_busy = 0;
+    free(seg_ent);
+    seg_ent = NULL;
     /* the cart's statics are reset for the next launch, so everything this
      * run took from the heap goes back now: the frame recorder's buffers
      * and the rasterizer's caches and shadows */
@@ -617,6 +661,764 @@ void Psyz_GpuWorkerStop(void) {
 
 volatile int psyz_trace_env; /* frames of E5/E6 tracing left (set by the game) */
 void Draw_SetBand(int y0, int y1);
+#ifdef ESP_PLATFORM
+/* the per-primitive diagnostics (on the worker that parses the batch) */
+static void prim_census(const u_long* q, int code, int core) {
+                {
+                    /* census of what actually reaches the rasterizer, and
+                     * the screen coords of the first few polys */
+                    static int shown = 8;
+                    psyz_prof_c[core].prim_by_code[(code >> 4) & 7]++;
+                    if (shown > 0 && code >= 0x20 && code < 0x40) {
+                        shown--;
+                        const short* w = (const short*)&q[1];
+                        printf("[prim] code %02X xy %d,%d %d,%d\n", code,
+                               w[0], w[1], w[2], w[3]);
+                    }
+                    /* Who painted the whole screen?
+                     *
+                     * An untextured polygon big enough to cover most of the
+                     * frame is never scenery -- it is a flash, a fade or a
+                     * curtain. When one of those comes out opaque white the
+                     * picture is gone and the cause is invisible from the
+                     * panel, so name it here: its colour says whether the
+                     * source is white to begin with, and bit 1 of the code is
+                     * ABE, the semi-transparency enable. A flash meant to be
+                     * blended that arrives with ABE clear is drawn solid, and
+                     * that alone turns a lighting effect into a blank screen.
+                     *
+                     * Flat primitives only (0x20-0x2F): their layout is one
+                     * colour word then plain XY pairs, so the vertices can be
+                     * read without decoding the gouraud interleave. */
+                    {
+                        /* The vertex stride is not fixed: a polygon packet is
+                         * one colour word and then, per vertex, XY plus a UV
+                         * word if textured plus a colour word if gouraud. My
+                         * first version assumed plain XY pairs and read the
+                         * next primitive's PSRAM pointer as a coordinate --
+                         * hence boxes like 24671,15472. Derive the stride from
+                         * the code bits instead: 0x10 gouraud, 0x08 quad,
+                         * 0x04 textured, 0x02 semi-transparent. */
+                        static int big = 12;
+                        const unsigned long* p = q;
+                        int lo_x = 32767, hi_x = -32768;
+                        int lo_y = 32767, hi_y = -32768;
+
+                        if (code < 0x40) {
+                            int stride = 1 + ((code & 0x04) ? 1 : 0) +
+                                         ((code & 0x10) ? 1 : 0);
+                            int n = (code & 0x08) ? 4 : 3;
+                            int v;
+                            for (v = 0; v < n; v++) {
+                                const short* xy =
+                                    (const short*)&p[1 + (long)v * stride];
+                                if (xy[0] < lo_x) lo_x = xy[0];
+                                if (xy[0] > hi_x) hi_x = xy[0];
+                                if (xy[1] < lo_y) lo_y = xy[1];
+                                if (xy[1] > hi_y) hi_y = xy[1];
+                            }
+                        } else if (code >= 0x60) {
+                            /* Rectangles are a different packet entirely --
+                             * colour, top-left, then a size word only when the
+                             * code says variable-size (bits 4-3 zero; 1/2/3
+                             * mean 1x1, 8x8, 16x16). A textured one slips a UV
+                             * word in between. Reading the size as if it were a
+                             * second vertex is what produced boxes like
+                             * 0,-7424. A full-screen fill is most likely to
+                             * arrive as exactly this. */
+                            const short* xy = (const short*)&p[1];
+                            int sz = (code >> 3) & 3;
+                            int w = sz == 2 ? 8 : sz == 3 ? 16 : 1;
+                            int h = w;
+                            if (sz == 0) {
+                                const short* wh = (const short*)
+                                    &p[2 + ((code & 0x04) ? 1 : 0)];
+                                w = wh[0];
+                                h = wh[1];
+                            }
+                            lo_x = xy[0];
+                            lo_y = xy[1];
+                            hi_x = xy[0] + w;
+                            hi_y = xy[1] + h;
+                        }
+                        /* The opaque black full-screen rectangle is the routine
+                         * background fill, once or twice per frame. Reporting
+                         * it would burn the quota long before anything
+                         * interesting happens, and what we are hunting only
+                         * shows up minutes into a session. Stay quiet for it. */
+                        /* Textured primitives are IN. They were excluded on the
+                         * reasoning that a white flash carries no texture --
+                         * which was wrong, and excluded the very thing being
+                         * hunted: a searchlight cone is a textured quad, and
+                         * the frame it appears in pays for three full screens
+                         * of texels. Instead of narrowing by kind, dedupe by
+                         * (code, colour) so a cone reported once does not
+                         * report again every frame. */
+                        static unsigned seen_key[16];
+                        static int      n_key;
+                        unsigned key = (unsigned)code << 24 |
+                                       (p[0] & 0xFFFFFFu);
+                        int k, fresh = 1;
+                        for (k = 0; k < n_key; k++)
+                            if (seen_key[k] == key) { fresh = 0; break; }
+
+                        if (big > 0 && fresh && (hi_x - lo_x) >= 240 &&
+                            (hi_y - lo_y) >= 160 &&
+                            !(code == 0x60 && (p[0] & 0xFFFFFF) == 0)) {
+                            unsigned long c = p[0];
+                            big--;
+                            if (n_key < 16) seen_key[n_key++] = key;
+                            printf("[cover] code %02X abe %d tex %d rgb "
+                                   "%02lX%02lX%02lX box %d,%d..%d,%d\n",
+                                   code, (code >> 1) & 1, (code >> 2) & 1,
+                                   c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF,
+                                   lo_x, lo_y, hi_x, hi_y);
+                        }
+                    }
+                }
+}
+#endif
+#include "esp_timer.h"
+#ifdef ESP_PLATFORM
+/* ---- the drawing in bands (two workers) -------------------------------
+ * The lead (psyz_raster, core 1) parses each batch alone and collects its
+ * drawing -- primitives, fills and the E1-E6 state between them -- into a
+ * segment: entries of the command's offset in the batch and the bands of
+ * VRAM rows it touches. Both workers then draw the segment a band at a
+ * time, whichever is free taking the next band nobody has drawn: the lead
+ * from the top, the helper (psyz_raster0, core 0, below the game threads)
+ * from the bottom. A band's rows see its primitives in stream order, so the
+ * pixels are those of one worker. The lead never waits for the helper but
+ * for a band it is in the middle of (the game may have preempted it), and
+ * then lifts it above the game threads until that band is done.
+ *
+ * A segment ends before anything the bands could disagree on: VRAM uploads
+ * and moves (the lead runs those alone, between segments), the end of the
+ * batch, a full segment, and a command that reads VRAM an earlier one in
+ * the segment wrote (a texture or CLUT drawn this frame: the frame-buffer
+ * effects) or writes VRAM an earlier one read. A primitive that samples rows
+ * it draws itself is drawn whole by the lead, alone. (tpm-decomp's runtime
+ * GPU works the same way.) */
+
+static void seg_ds_apply(const SegState* s) {
+    u_long t = s->e1;
+    Draw_SetTexpageMode((ParamDrawTexpageMode*)&t);
+    Draw_SetAreaStart(s->ax0, s->ay0);
+    Draw_SetAreaEnd(s->ax1, s->ay1);
+    Draw_SetOffset((int)s->e5 & 0x7FF, (int)(s->e5 >> 11) & 0x7FF);
+    Draw_SetMask(!!(s->e6 & 1), !!(s->e6 & 2));
+}
+static void seg_ds_update(u_long op) {
+    switch ((op >> 24) & 0xFF) {
+    case 0xE1: ds.e1 = op; break;
+    case 0xE3: ds.ax0 = (int)op & 0x3FF; ds.ay0 = (int)(op >> 10) & 0x3FF; break;
+    case 0xE4: ds.ax1 = (int)op & 0x3FF; ds.ay1 = (int)(op >> 10) & 0x3FF; break;
+    case 0xE5: ds.e5 = op & 0x3FFFFF; break;
+    case 0xE6: ds.e6 = op & 3; break;
+    default: break; /* E2, the texture window: this rasterizer ignores it */
+    }
+}
+
+static inline void sbox_set(SegBox* b, int x0, int y0, int x1, int y1) {
+    b->x0 = x0;
+    b->y0 = y0;
+    b->x1 = x1;
+    b->y1 = y1;
+}
+static inline void sbox_clear(SegBox* b) { sbox_set(b, 1, 1, 0, 0); }
+static inline int sbox_empty(const SegBox* b) { return b->x0 > b->x1; }
+static inline void sbox_add(SegBox* b, const SegBox* a) {
+    if (sbox_empty(a)) return;
+    if (sbox_empty(b)) {
+        *b = *a;
+        return;
+    }
+    if (a->x0 < b->x0) b->x0 = a->x0;
+    if (a->y0 < b->y0) b->y0 = a->y0;
+    if (a->x1 > b->x1) b->x1 = a->x1;
+    if (a->y1 > b->y1) b->y1 = a->y1;
+}
+static inline int sbox_hit(const SegBox* a, const SegBox* b) {
+    return !sbox_empty(a) && !sbox_empty(b) && a->x0 <= b->x1 && b->x0 <= a->x1 &&
+           a->y0 <= b->y1 && b->y0 <= a->y1;
+}
+static inline int sboxes_hit(const SegBox* a, const SegBoxes* l) {
+    for (int i = 0; i < l->n; i++)
+        if (sbox_hit(a, &l->b[i])) return 1;
+    return 0;
+}
+static inline int sbox_area(const SegBox* b) { return (b->x1 - b->x0 + 1) * (b->y1 - b->y0 + 1); }
+/* into a box it touches, else a new one, else the one it grows least */
+static void sboxes_add(SegBoxes* l, const SegBox* a) {
+    if (sbox_empty(a)) return;
+    int best = -1, best_cost = 0;
+    for (int i = 0; i < l->n; i++) {
+        const SegBox* b = &l->b[i];
+        if (a->x0 <= b->x1 + 1 && b->x0 <= a->x1 + 1 && a->y0 <= b->y1 + 1 && b->y0 <= a->y1 + 1) {
+            sbox_add(&l->b[i], a);
+            return;
+        }
+        SegBox u = *b;
+        sbox_add(&u, a);
+        const int cost = sbox_area(&u) - sbox_area(b);
+        if (best < 0 || cost < best_cost) best = i, best_cost = cost;
+    }
+    if (l->n < SEG_BOXES) {
+        l->b[l->n++] = *a;
+        return;
+    }
+    sbox_add(&l->b[best], a);
+}
+
+/* The VRAM a textured primitive reads, from the range of its UVs (a texel of
+ * slack for the interpolation's rounding; the whole page when a wrap makes
+ * the range unclear): its texels and its CLUT. */
+static void seg_tex_reads(u_long tpage, u_long clut, int u0, int u1, int v0, int v1, SegBox* tx,
+                          SegBox* cl) {
+    const int px = (int)(tpage & 0xF) * 64, py = (int)((tpage >> 4) & 1) * 256;
+    const int bpp = (int)((tpage >> 7) & 3);
+    const int sh = bpp == 0 ? 2 : bpp == 1 ? 1 : 0;
+    u0--, u1++, v0--, v1++;
+    if (u0 < 0 || u1 > 255) u0 = 0, u1 = 255;
+    if (v0 < 0 || v1 > 255) v0 = 0, v1 = 255;
+    sbox_set(tx, px + (u0 >> sh), py + v0, px + (u1 >> sh), py + v1);
+    if (tx->x1 >= VRAM_W) /* past the row's end: the next row's start */
+        sbox_set(tx, 0, tx->y0, VRAM_W - 1, tx->y1 + 1 < VRAM_H ? tx->y1 + 1 : VRAM_H - 1);
+    sbox_clear(cl);
+    if (bpp < 2) {
+        const int cx = (int)(clut & 0x3F) * 16, cy = (int)((clut >> 6) & 0x1FF);
+        const int n = bpp == 0 ? 16 : 256;
+        if (cx + n <= VRAM_W)
+            sbox_set(cl, cx, cy, cx + n - 1, cy);
+        else
+            sbox_set(cl, 0, cy, VRAM_W - 1, cy + 1 < VRAM_H ? cy + 1 : VRAM_H - 1);
+    }
+}
+
+static inline int seg_s11(u_long v) { return (int)(((v & 0x7FF) ^ 0x400) - 0x400); }
+
+/* the words of the primitive at p: Draw_PushPrim's own accounting */
+static int seg_prim_len(const u_long* p, int max_len) {
+    const int c = (int)(p[0] >> 24) & 0xFF;
+    const int tex = (c & 0x04) != 0, gou = (c & 0x10) != 0;
+    int n;
+    if (!(c & 0x40)) { /* polygon */
+        const int nv = (c & 0x08) ? 4 : 3;
+        n = 1 + nv * (1 + tex) + (nv - 1) * gou;
+    } else if (!(c & 0x20)) { /* line */
+        int np = ((c >> 2) & 3) + 1, pad = 1;
+        if (np == 1) {
+            pad = 0;
+            np = 2;
+        }
+        n = 1 + np + (np - 1) * gou + pad;
+    } else { /* rectangle */
+        n = 2 + tex + (((c & ~3) == 0x60 || (c & ~3) == 0x64) ? 1 : 0);
+    }
+    return n < max_len ? n : max_len;
+}
+
+/* What a drawing command writes (a primitive: clipped to the draw area; a
+ * fill ignores it) and, textured, reads. 0: it draws nothing. Mirrors the
+ * rasterizer's arithmetic (Draw_PushPrim, soft_clear_image). */
+static int seg_extent(const u_long* cmd, int len, SegBox* wr, SegBox* tx, SegBox* cl) {
+    const int c = (int)(cmd[0] >> 24) & 0xFF;
+    sbox_clear(tx);
+    sbox_clear(cl);
+    if (c == 0x02) {
+        int x = (short)(cmd[1] & 0xFFFF), y = (short)((cmd[1] >> 16) & 0xFFFF);
+        int w = (short)(cmd[2] & 0xFFFF), h = (short)((cmd[2] >> 16) & 0xFFFF);
+        if (w <= 0 || h <= 0) return 0;
+        if (w > VRAM_W) w = VRAM_W;
+        if (h > VRAM_H) h = VRAM_H;
+        if (x < 0 || x + w > VRAM_W) x = 0, w = VRAM_W; /* (it wraps) */
+        y &= VRAM_H - 1;
+        sbox_set(wr, x, y, x + w - 1, y + h - 1);
+        if (wr->y1 >= VRAM_H) wr->y0 = 0, wr->y1 = VRAM_H - 1;
+        return 1;
+    }
+    const int ox = (int)(ds.e5 & 0x7FF) % VRAM_W, oy = (int)((ds.e5 >> 11) & 0x7FF) % VRAM_H;
+    const int tex = (c & 4) && (c < 0x40 || c >= 0x60); /* (bit 2 of a line is not) */
+    int x0 = 1 << 20, y0 = 1 << 20, x1 = -(1 << 20), y1 = -(1 << 20);
+    int u0 = 255, u1 = 0, v0 = 255, v1 = 0;
+    u_long tpage = ds.e1 & 0x1FF, clut = 0;
+#define EXT_XY(xy)                                                             \
+    do {                                                                       \
+        const int X = seg_s11(xy) + ox, Y = seg_s11((xy) >> 16) + oy;          \
+        if (X < x0) x0 = X;                                                    \
+        if (X > x1) x1 = X;                                                    \
+        if (Y < y0) y0 = Y;                                                    \
+        if (Y > y1) y1 = Y;                                                    \
+    } while (0)
+    if (c < 0x40) { /* polygon */
+        const int n = (c & 8) ? 4 : 3, gou = (c & 0x10) != 0;
+        int i = 1;
+        for (int k = 0; k < n; k++) {
+            if (k && gou) i++;
+            if (i >= len) break;
+            EXT_XY(cmd[i]);
+            i++;
+            if (tex && i < len) {
+                const u_long uv = cmd[i++];
+                const int U = (int)(uv & 0xFF), V = (int)((uv >> 8) & 0xFF);
+                if (U < u0) u0 = U;
+                if (U > u1) u1 = U;
+                if (V < v0) v0 = V;
+                if (V > v1) v1 = V;
+                if (k == 0) clut = uv >> 16;
+                if (k == 1) tpage = uv >> 16;
+            }
+        }
+    } else if (c < 0x60) { /* line */
+        int np = ((c >> 2) & 3) + 1;
+        if (np == 1) np = 2;
+        int i = 1;
+        for (int k = 0; k < np && i < len; k++) {
+            EXT_XY(cmd[i]);
+            i++;
+            if (k + 1 < np && (c & 0x10)) i++;
+        }
+    } else { /* rectangle */
+        int i = 1;
+        EXT_XY(cmd[i]);
+        i++;
+        int U = 0, V = 0;
+        if (tex) {
+            const u_long uv = cmd[i++];
+            U = (int)(uv & 0xFF);
+            V = (int)((uv >> 8) & 0xFF);
+            clut = uv >> 16;
+        }
+        int w, h;
+        switch ((c >> 3) & 3) {
+        case 0: w = (short)(cmd[i] & 0xFFFF); h = (short)(cmd[i] >> 16); break;
+        case 1: w = h = 1; break;
+        case 2: w = h = 8; break;
+        default: w = h = 16; break;
+        }
+        if (w <= 0 || h <= 0) return 0;
+        x1 = x0 + w - 1;
+        y1 = y0 + h - 1;
+        u0 = U, u1 = U + w - 1, v0 = V, v1 = V + h - 1;
+    }
+#undef EXT_XY
+    if (x0 > x1) return 0;
+    if (x0 < ds.ax0) x0 = ds.ax0;
+    if (x1 > ds.ax1) x1 = ds.ax1;
+    if (y0 < ds.ay0) y0 = ds.ay0;
+    if (y1 > ds.ay1) y1 = ds.ay1;
+    if (x1 > VRAM_W - 1) x1 = VRAM_W - 1;
+    if (y1 > VRAM_H - 1) y1 = VRAM_H - 1;
+    if (x0 > x1 || y0 > y1) return 0;
+    sbox_set(wr, x0, y0, x1, y1);
+    if (tex) seg_tex_reads(tpage, clut, u0, u1, v0, v1, tx, cl);
+    return 1;
+}
+
+static inline uint32_t seg_band_bits(int y0, int y1) {
+    const int b0 = y0 >> BAND_SHIFT, b1 = y1 >> BAND_SHIFT;
+    return (uint32_t)((2ull << b1) - (1ull << b0));
+}
+
+/* one drawing command (a primitive, a fill, E1-E6) into the rasterizer */
+static void seg_draw_cmd(const u_long* cmd, int max_len) {
+    const u_long op = cmd[0];
+    const int code = (int)(op >> 24) & 0xFF;
+    if (code >= 0x20 && code < 0x80) {
+        Draw_PushPrim((u_long*)cmd, max_len);
+        return;
+    }
+    switch (code) {
+    case 0x02: {
+        RECT rect;
+        rect.x = (short)(cmd[1] & 0xFFFF);
+        rect.y = (short)((cmd[1] >> 16) & 0xFFFF);
+        rect.w = (short)(cmd[2] & 0xFFFF);
+        rect.h = (short)((cmd[2] >> 16) & 0xFFFF);
+        Draw_ClearImage(&rect, (u_char)(op & 0xFF), (u_char)((op >> 8) & 0xFF),
+                        (u_char)((op >> 16) & 0xFF));
+        break;
+    }
+    case 0xE1: {
+        u_long t = op;
+        Draw_SetTexpageMode((ParamDrawTexpageMode*)&t);
+        break;
+    }
+    case 0xE3: Draw_SetAreaStart((int)op & 0x3FF, (int)(op >> 10) & 0x3FF); break;
+    case 0xE4: Draw_SetAreaEnd((int)op & 0x3FF, (int)(op >> 10) & 0x3FF); break;
+    case 0xE5: Draw_SetOffset((int)op & 0x7FF, (int)(op >> 11) & 0x7FF); break;
+    case 0xE6: Draw_SetMask(!!(op & 1), !!(op & 2)); break;
+    default: break;
+    }
+}
+
+/* the segment, clipped to rows y0..y1: the entries with a bit in `bits` */
+static void seg_run(uint32_t bits, int y0, int y1) {
+    seg_ds_apply(&seg_s0);
+    Draw_SetBand(y0, y1);
+    for (int k = 0; k < seg_cnt; k++) {
+        if (seg_ent[k].bits & bits) {
+            const int off = (int)seg_ent[k].off;
+            seg_draw_cmd(seg_buf + off, seg_len - off);
+        }
+    }
+}
+static void seg_band(int b) {
+    const int rows = 1 << BAND_SHIFT;
+    seg_run(1u << b, b * rows, b * rows + rows - 1);
+}
+/* seg_list[lo..hi) in one pass: a triangle crossing their bands is set up
+ * once, not once per band (the bands between are empty or in the list) */
+static void seg_bands(int lo, int hi) {
+    const int rows = 1 << BAND_SHIFT;
+    uint32_t bits = 0;
+    for (int i = lo; i < hi; i++) bits |= 1u << seg_list[i];
+    seg_run(bits, seg_list[lo] * rows, seg_list[hi - 1] * rows + rows - 1);
+}
+/* the helper's share of a segment's bands lately, in 1/256ths: the lead
+ * takes what the helper has not been taking as one run first */
+static uint32_t helper_share = 64;
+
+/* Draws the segment (with the helper, when it is worth it) and empties it.
+ * Afterwards the lead's rasterizer state is the stream's, over all rows. */
+static void seg_flush(void) {
+    if (!seg_cnt) return;
+    const uint32_t mask = seg_mask;
+    if (mask && (seg_prims < SEG_SOLO || !(mask & (mask - 1)) || !raster_task0)) {
+        seg_run(~0u, 0, VRAM_H - 1);
+        psyz_prof_single_batches++;
+    } else if (mask) {
+        int nb = 0;
+        for (int b = 0; b < 32; b++)
+            if ((mask >> b) & 1) seg_list[nb++] = (uint8_t)b;
+        __atomic_store_n(&seg_done, 0, __ATOMIC_RELAXED);
+        seg_gen = (seg_gen + 1) & 0xFFFF;
+        __atomic_store_n(&seg_claim, (seg_gen << 16) | ((uint32_t)nb << 8), __ATOMIC_RELEASE);
+        xTaskNotifyGive(raster_task0);
+        /* The first claim is a run of the bands the helper is not expected
+         * to take (its recent share), less one it may take if it is free:
+         * while the game keeps core 0 busy the lead draws in about two
+         * passes instead of one per band. Then a band at a time, the helper
+         * taking from the back. */
+        uint32_t mine = 0;
+        int first = 1;
+        for (;;) {
+            uint32_t s = __atomic_load_n(&seg_claim, __ATOMIC_ACQUIRE);
+            const uint32_t lo = s & 0xFF, hi = (s >> 8) & 0xFF;
+            if (lo >= hi) break;
+            uint32_t k = 1;
+            if (first) {
+                k = (hi - lo) * (256 - helper_share) / 256;
+                k = k > 1 ? k - 1 : 1;
+            }
+            if (!__atomic_compare_exchange_n(&seg_claim, &s, s + k, 0, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_ACQUIRE))
+                continue;
+            if (k == 1)
+                seg_band(seg_list[lo]);
+            else
+                seg_bands((int)lo, (int)(lo + k));
+            mine += k;
+            first = 0;
+        }
+        /* the helper's bands: done, or one in flight (the game may have
+         * preempted it mid-band: lift it above the game threads) */
+        const uint32_t theirs = (uint32_t)nb - mine;
+        if (__atomic_load_n(&seg_done, __ATOMIC_ACQUIRE) != theirs) {
+            const long long t0 = esp_timer_get_time();
+            vTaskPrioritySet(raster_task0, HELPER_BOOST_PRIO);
+            while (__atomic_load_n(&seg_done, __ATOMIC_ACQUIRE) != theirs) {
+            }
+            vTaskPrioritySet(raster_task0, HELPER_PRIO);
+            psyz_seg_wait_us += (unsigned long long)(esp_timer_get_time() - t0);
+        }
+        psyz_seg_bands[0] += theirs;
+        psyz_seg_bands[1] += mine;
+        helper_share = (helper_share * 7 + theirs * 256 / (uint32_t)nb) / 8;
+        psyz_prof_dual_batches++;
+    }
+    seg_cnt = seg_prims = 0;
+    seg_mask = 0;
+    seg_wr.n = seg_rd.n = 0;
+    psyz_seg_count++;
+    seg_ds_apply(&ds); /* (uploads and moves run on the lead's state) */
+    Draw_SetBand(0, VRAM_H - 1);
+}
+
+/* the drawing command at seg_buf[off] (n words) into the segment */
+static void seg_add(int off, int n) {
+    const u_long* cmd = seg_buf + off;
+    const int c = (int)(cmd[0] >> 24) & 0xFF;
+    const int state = c >= 0xE1 && c <= 0xE6;
+    SegBox wr, tx, cl;
+    uint32_t bits = ~0u;
+    int one_band = 0;
+    if (state && !seg_cnt) {
+        seg_ds_update(cmd[0]); /* (the next segment starts from it) */
+        return;
+    }
+    if (!state) {
+        if (!seg_extent(cmd, n, &wr, &tx, &cl)) return; /* draws nothing */
+        bits = seg_band_bits(wr.y0, wr.y1);
+        /* reads and writes all in one band: one core draws it, after the
+         * segment's earlier entries there -- as one worker would */
+        uint32_t rbits = 0;
+        if (!sbox_empty(&tx)) rbits |= seg_band_bits(tx.y0, tx.y1);
+        if (!sbox_empty(&cl)) rbits |= seg_band_bits(cl.y0, cl.y1);
+        one_band = !(bits & (bits - 1)) && !(rbits & ~bits);
+        if (one_band) {
+            /* (no ordering against the other bands: nothing to check) */
+        } else if (sbox_hit(&tx, &wr) || sbox_hit(&cl, &wr)) {
+#ifdef PSYZ_BAND_DIAG
+            {
+                static int shown = 24;
+                if (shown > 0) {
+                    shown--;
+                    printf("[bands] self-sampling %02X: writes %d,%d..%d,%d reads %d,%d..%d,%d clut %d,%d..%d,%d "
+                           "e1 %03lx w1 %08lx w2 %08lx w3 %08lx\n",
+                           c, wr.x0, wr.y0, wr.x1, wr.y1, tx.x0, tx.y0, tx.x1, tx.y1, cl.x0, cl.y0, cl.x1,
+                           cl.y1, (unsigned long)(ds.e1 & 0x1FF), (unsigned long)cmd[1],
+                           (unsigned long)cmd[2], (unsigned long)(n > 3 ? cmd[3] : 0));
+                }
+            }
+#endif
+            /* samples rows it draws: whole, by the lead, in order */
+            psyz_seg_self++;
+            seg_flush();
+            seg_s0 = ds;
+            seg_ent[0].off = (uint32_t)off;
+            seg_ent[0].bits = bits;
+            seg_cnt = 1;
+            seg_prims = 1;
+            seg_mask = bits;
+            seg_flush();
+            return;
+        }
+        if ((!one_band && (sboxes_hit(&tx, &seg_wr) || sboxes_hit(&cl, &seg_wr))) || sboxes_hit(&wr, &seg_rd)) {
+#ifdef PSYZ_BAND_DIAG
+            {
+                static int shown = 12;
+                if (shown > 0) {
+                    shown--;
+                    printf("[bands] split before %02X: writes %d,%d..%d,%d reads %d,%d..%d,%d | segment boxes "
+                           "written %d read %d\n",
+                           c, wr.x0, wr.y0, wr.x1, wr.y1, tx.x0, tx.y0, tx.x1, tx.y1, seg_wr.n, seg_rd.n);
+                }
+            }
+#endif
+            psyz_seg_hazards++;
+            seg_flush();
+        }
+    }
+    if (seg_cnt == SEG_MAX) seg_flush();
+    if (!seg_cnt) seg_s0 = ds;
+    seg_ent[seg_cnt].off = (uint32_t)off;
+    seg_ent[seg_cnt].bits = bits;
+    seg_cnt++;
+    if (state) {
+        seg_ds_update(cmd[0]);
+        return;
+    }
+    seg_mask |= bits;
+    seg_prims++;
+    sboxes_add(&seg_wr, &wr);
+    if (!one_band) {
+        /* (a one-band entry's reads come before any later write to its
+         * rows: the same band, the same core, in order) */
+        sboxes_add(&seg_rd, &tx);
+        sboxes_add(&seg_rd, &cl);
+    }
+}
+
+/* the helper (psyz_raster0): bands from the back of each segment's list */
+static void psyz_helper_loop(void) {
+    for (;;) {
+        uint32_t s = __atomic_load_n(&seg_claim, __ATOMIC_ACQUIRE);
+        const uint32_t lo = s & 0xFF, hi = (s >> 8) & 0xFF;
+        if (lo >= hi) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(&seg_claim, &s, s - 0x100, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_ACQUIRE))
+            continue;
+        const long long t0 = esp_timer_get_time();
+        seg_band(seg_list[hi - 1]);
+        psyz_prof_exeq0_us += (unsigned)(esp_timer_get_time() - t0);
+        __atomic_add_fetch(&seg_done, 1, __ATOMIC_RELEASE);
+    }
+}
+
+/* the lead's batch: parse, collect, draw in bands */
+static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
+    const long long exec_t0 = esp_timer_get_time();
+    RECT rect;
+    unsigned int x, y;
+    sotn_exeque_count++;
+    if (psyz_trace_env > 0) {
+        printf("[env] --- queue of %d words ---\n", queue_len);
+        psyz_trace_env--;
+    }
+    seg_buf = queue_buf;
+    seg_len = queue_len;
+    Draw_SetBand(0, VRAM_H - 1);
+    for (int i = 0; i < queue_len; i++) {
+        const u_long op = queue_buf[i];
+        const int code = (int)(op >> 24) & 0xFF;
+        switch (code) {
+        case 0x00:
+            break;
+        case 0x01: /* clear cache: nothing to do here */
+            GPU_clear_cache();
+            break;
+        case 0x02:
+            seg_add(i, 3);
+            i += 2;
+            break;
+        case 0x80: /* move image; the GPU truncates coords to 10/9 bits */
+            seg_flush();
+            rect.x = (short)(queue_buf[i + 1] & 0x3FF);
+            rect.y = (short)((queue_buf[i + 1] >> 16) & 0x1FF);
+            rect.w = (short)(queue_buf[i + 3] & 0x7FF);
+            rect.h = (short)((queue_buf[i + 3] >> 16) & 0x3FF);
+            x = queue_buf[i + 2] & 0x3FF;
+            y = (queue_buf[i + 2] >> 16) & 0x1FF;
+            Draw_MoveImage(&rect, x, y);
+            sotn_move_count++;
+            i += 3;
+            break;
+        case 0xA0: { /* an upload inside the display list (see psyz_exec_queue) */
+            RECT wrect;
+            u32 words;
+            seg_flush();
+            wrect.x = (short)(queue_buf[i + 1] & 0x3FF);
+            wrect.y = (short)((queue_buf[i + 1] >> 16) & 0x1FF);
+            wrect.w = (short)(queue_buf[i + 2] & 0x7FF);
+            wrect.h = (short)((queue_buf[i + 2] >> 16) & 0x3FF);
+            words = ((u32)wrect.w * (u32)wrect.h + 1) / 2;
+            if (wrect.w > 0 && wrect.h > 0 && i + 2 + (int)words < queue_len) {
+                Draw_LoadImage(&wrect, (u_long*)&queue_buf[i + 3]);
+            }
+            i += 2 + (int)words;
+            break;
+        }
+        case 0xC0: /* read image */
+            seg_flush();
+            GPU_read_image();
+            break;
+        case 0xE1:
+        case 0xE2:
+        case 0xE6:
+            seg_add(i, 1);
+            break;
+        case 0xE3:
+            { static int b = 6; if (b > 0) { b--;
+                printf("[env] E3 area start %d,%d (raw %08lx)\n",
+                       (int)op & 0x3FF, (int)(op >> 10) & 0x3FF, (unsigned long)op); } }
+            seg_add(i, 1);
+            break;
+        case 0xE4:
+            { static int b = 6; if (b > 0) { b--;
+                printf("[env] E4 area end %d,%d (raw %08lx)\n",
+                       (int)op & 0x3FF, (int)(op >> 10) & 0x3FF, (unsigned long)op); } }
+            seg_add(i, 1);
+            break;
+        case 0xE5:
+            { static int b = 6; if (b > 0) { b--;
+                printf("[env] E5 offset %d,%d (raw %08lx)\n",
+                       (int)op & 0x7FF, (int)(op >> 11) & 0x7FF, (unsigned long)op); } }
+            seg_add(i, 1);
+            break;
+        default:
+            if (code >= 0x20 && code < 0x80) {
+                const int n = seg_prim_len(&queue_buf[i], queue_len - i);
+                prim_census(&queue_buf[i], code, 1);
+                seg_add(i, n);
+                i += n - 1;
+                break;
+            }
+            WARNF("unsupported command %02X", code);
+            break;
+        }
+    }
+    seg_flush();
+    {
+        const unsigned us = (unsigned)(esp_timer_get_time() - exec_t0);
+        psyz_prof_exeq_us += us;
+    }
+    {
+        /* the helper's share of the bands, for the telemetry; now and then
+         * the whole picture on the console */
+        static unsigned batches, last[2];
+        const unsigned h = psyz_seg_bands[0] - last[0], w = psyz_seg_bands[1] - last[1];
+        if (h + w >= 64) {
+            psyz_raster_split_row = (int)(h * 100 / (h + w));
+            last[0] = psyz_seg_bands[0];
+            last[1] = psyz_seg_bands[1];
+        }
+        if (++batches % 600 == 0) {
+            printf("[gpu] bands: %u segments, %u VRAM-dependency splits, %u self-sampling, "
+                   "helper %u / lead %u bands, the lead waited %u ms\n",
+                   psyz_seg_count, psyz_seg_hazards, psyz_seg_self, psyz_seg_bands[0],
+                   psyz_seg_bands[1], (unsigned)(psyz_seg_wait_us / 1000));
+        }
+    }
+}
+
+#ifdef PSYZ_BAND_CHECK
+/* development: every batch drawn by one worker, then again in bands from the
+ * same VRAM, and the two compared over the whole of VRAM */
+static u16 *chk_pre, *chk_one;
+static unsigned chk_batches, chk_bad;
+static void psyz_band_check(u_long* buf, int len) {
+    extern unsigned short* g_RawVram;
+    void Draw_FlushCaches(void);
+    const size_t bytes = (size_t)VRAM_W * VRAM_H * 2;
+    if (!chk_pre) {
+        chk_pre = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+        chk_one = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+        if (!chk_pre || !chk_one) {
+            printf("[bandchk] no memory: checks off\n");
+            free(chk_pre);
+            free(chk_one);
+            chk_pre = chk_one = NULL;
+        }
+    }
+    if (!chk_pre) {
+        psyz_lead_exec(buf, len);
+        return;
+    }
+    memcpy(chk_pre, g_RawVram, bytes);
+    const SegState ds0 = ds;
+    psyz_exec_queue(buf, len, 0, VRAM_H - 1);
+    ds = ds0;
+    memcpy(chk_one, g_RawVram, bytes);
+    memcpy(g_RawVram, chk_pre, bytes);
+    Draw_FlushCaches();
+    seg_ds_apply(&ds); /* the state the batch started from */
+    psyz_lead_exec(buf, len);
+    unsigned diff = 0, fx = 0, fy = 0;
+    for (unsigned k = 0; k < VRAM_W * VRAM_H; k++) {
+        if (g_RawVram[k] != chk_one[k]) {
+            if (!diff) fx = k % VRAM_W, fy = k / VRAM_W;
+            diff++;
+        }
+    }
+    chk_batches++;
+    if (diff) {
+        chk_bad++;
+        if (chk_bad <= 20)
+            printf("[bandchk] batch %u (%d words): %u pixels differ, the first at %u,%u\n",
+                   chk_batches, len, diff, fx, fy);
+        memcpy(g_RawVram, chk_one, bytes); /* carry on from the reference */
+        Draw_FlushCaches();
+    }
+    if (chk_batches % 300 == 0)
+        printf("[bandchk] %u batches checked, %u differ (segments %u, splits %u, self %u)\n",
+               chk_batches, chk_bad, psyz_seg_count, psyz_seg_hazards, psyz_seg_self);
+}
+#endif
+#endif
 static int psyz_exec_queue(u_long* queue_buf, int queue_len, int band_y0, int band_y1) {
     RECT rect;
     unsigned int x, y;
@@ -713,6 +1515,9 @@ int Psyz_GpuExeque() {
 #endif
             break;
         case 0xE1:
+#ifdef ESP_PLATFORM
+            seg_ds_update(op);
+#endif
             Draw_SetTexpageMode((ParamDrawTexpageMode*)&op);
             break;
         case 0xE2:
@@ -728,6 +1533,9 @@ int Psyz_GpuExeque() {
                        (int)op & 0x3FF, (int)(op >> 10) & 0x3FF,
                        (unsigned long)op); } }
 #endif
+#ifdef ESP_PLATFORM
+            seg_ds_update(op);
+#endif
             Draw_SetAreaStart((int)op & 0x3FF, (int)(op >> 10) & 0x3FF);
             break;
         case 0xE4:
@@ -737,6 +1545,9 @@ int Psyz_GpuExeque() {
                        (int)op & 0x3FF, (int)(op >> 10) & 0x3FF,
                        (unsigned long)op); } }
 #endif
+#ifdef ESP_PLATFORM
+            seg_ds_update(op);
+#endif
             Draw_SetAreaEnd((int)op & 0x3FF, (int)(op >> 10) & 0x3FF);
             break;
         case 0xE5:
@@ -745,6 +1556,9 @@ int Psyz_GpuExeque() {
                 printf("[env] E5 offset %d,%d (raw %08lx)\n",
                        (int)op & 0x7FF, (int)(op >> 11) & 0x7FF,
                        (unsigned long)op); } }
+#endif
+#ifdef ESP_PLATFORM
+            seg_ds_update(op);
 #endif
             Draw_SetOffset((int)op & 0x7FF, (int)(op >> 11) & 0x7FF);
 #ifdef ESP_PLATFORM
@@ -761,123 +1575,15 @@ int Psyz_GpuExeque() {
                        (int)((op >> 1) & 1));
             }
 #endif
+#ifdef ESP_PLATFORM
+            seg_ds_update(op);
+#endif
             Draw_SetMask(!!(op & 1), !!(op & 2));
             break;
         default:
             if (code >= 0x20 && code < 0x80) {
 #ifdef ESP_PLATFORM
-                {
-                    /* census of what actually reaches the rasterizer, and
-                     * the screen coords of the first few polys */
-                    static int shown = 8;
-                    psyz_prof_c[core].prim_by_code[(code >> 4) & 7]++;
-                    if (shown > 0 && code >= 0x20 && code < 0x40) {
-                        shown--;
-                        const short* w = (const short*)&queue_buf[i + 1];
-                        printf("[prim] code %02X xy %d,%d %d,%d\n", code,
-                               w[0], w[1], w[2], w[3]);
-                    }
-                    /* Who painted the whole screen?
-                     *
-                     * An untextured polygon big enough to cover most of the
-                     * frame is never scenery -- it is a flash, a fade or a
-                     * curtain. When one of those comes out opaque white the
-                     * picture is gone and the cause is invisible from the
-                     * panel, so name it here: its colour says whether the
-                     * source is white to begin with, and bit 1 of the code is
-                     * ABE, the semi-transparency enable. A flash meant to be
-                     * blended that arrives with ABE clear is drawn solid, and
-                     * that alone turns a lighting effect into a blank screen.
-                     *
-                     * Flat primitives only (0x20-0x2F): their layout is one
-                     * colour word then plain XY pairs, so the vertices can be
-                     * read without decoding the gouraud interleave. */
-                    {
-                        /* The vertex stride is not fixed: a polygon packet is
-                         * one colour word and then, per vertex, XY plus a UV
-                         * word if textured plus a colour word if gouraud. My
-                         * first version assumed plain XY pairs and read the
-                         * next primitive's PSRAM pointer as a coordinate --
-                         * hence boxes like 24671,15472. Derive the stride from
-                         * the code bits instead: 0x10 gouraud, 0x08 quad,
-                         * 0x04 textured, 0x02 semi-transparent. */
-                        static int big = 12;
-                        const unsigned long* p = &queue_buf[i];
-                        int lo_x = 32767, hi_x = -32768;
-                        int lo_y = 32767, hi_y = -32768;
-
-                        if (code < 0x40) {
-                            int stride = 1 + ((code & 0x04) ? 1 : 0) +
-                                         ((code & 0x10) ? 1 : 0);
-                            int n = (code & 0x08) ? 4 : 3;
-                            int v;
-                            for (v = 0; v < n; v++) {
-                                const short* xy =
-                                    (const short*)&p[1 + (long)v * stride];
-                                if (xy[0] < lo_x) lo_x = xy[0];
-                                if (xy[0] > hi_x) hi_x = xy[0];
-                                if (xy[1] < lo_y) lo_y = xy[1];
-                                if (xy[1] > hi_y) hi_y = xy[1];
-                            }
-                        } else if (code >= 0x60) {
-                            /* Rectangles are a different packet entirely --
-                             * colour, top-left, then a size word only when the
-                             * code says variable-size (bits 4-3 zero; 1/2/3
-                             * mean 1x1, 8x8, 16x16). A textured one slips a UV
-                             * word in between. Reading the size as if it were a
-                             * second vertex is what produced boxes like
-                             * 0,-7424. A full-screen fill is most likely to
-                             * arrive as exactly this. */
-                            const short* xy = (const short*)&p[1];
-                            int sz = (code >> 3) & 3;
-                            int w = sz == 2 ? 8 : sz == 3 ? 16 : 1;
-                            int h = w;
-                            if (sz == 0) {
-                                const short* wh = (const short*)
-                                    &p[2 + ((code & 0x04) ? 1 : 0)];
-                                w = wh[0];
-                                h = wh[1];
-                            }
-                            lo_x = xy[0];
-                            lo_y = xy[1];
-                            hi_x = xy[0] + w;
-                            hi_y = xy[1] + h;
-                        }
-                        /* The opaque black full-screen rectangle is the routine
-                         * background fill, once or twice per frame. Reporting
-                         * it would burn the quota long before anything
-                         * interesting happens, and what we are hunting only
-                         * shows up minutes into a session. Stay quiet for it. */
-                        /* Textured primitives are IN. They were excluded on the
-                         * reasoning that a white flash carries no texture --
-                         * which was wrong, and excluded the very thing being
-                         * hunted: a searchlight cone is a textured quad, and
-                         * the frame it appears in pays for three full screens
-                         * of texels. Instead of narrowing by kind, dedupe by
-                         * (code, colour) so a cone reported once does not
-                         * report again every frame. */
-                        static unsigned seen_key[16];
-                        static int      n_key;
-                        unsigned key = (unsigned)code << 24 |
-                                       (p[0] & 0xFFFFFFu);
-                        int k, fresh = 1;
-                        for (k = 0; k < n_key; k++)
-                            if (seen_key[k] == key) { fresh = 0; break; }
-
-                        if (big > 0 && fresh && (hi_x - lo_x) >= 240 &&
-                            (hi_y - lo_y) >= 160 &&
-                            !(code == 0x60 && (p[0] & 0xFFFFFF) == 0)) {
-                            unsigned long c = p[0];
-                            big--;
-                            if (n_key < 16) seen_key[n_key++] = key;
-                            printf("[cover] code %02X abe %d tex %d rgb "
-                                   "%02lX%02lX%02lX box %d,%d..%d,%d\n",
-                                   code, (code >> 1) & 1, (code >> 2) & 1,
-                                   c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF,
-                                   lo_x, lo_y, hi_x, hi_y);
-                        }
-                    }
-                }
+                prim_census(&queue_buf[i], code, core);
 #endif
                 i += Draw_PushPrim(&queue_buf[i], queue_len - i) - 1;
                 break;
