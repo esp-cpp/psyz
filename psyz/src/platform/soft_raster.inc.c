@@ -27,7 +27,16 @@
  * the draw area and offset, the mask, the texpage mode, the CLUT cache. */
 #ifdef ESP_PLATFORM
 #include "esp_cpu.h"
-static inline int soft_core(void) { return (int)esp_cpu_get_core_id(); }
+/* mhartid, read without esp_cpu_get_core_id()'s volatile: the workers are
+ * pinned to their cores, so the compiler may read it once and reuse it.
+ * Through the volatile read every access to the per-core state (st.x0,
+ * st.ox, the window, the mask...) re-read the CSR and rebuilt the address,
+ * about six instructions each, dozens of times a triangle. */
+static inline __attribute__((always_inline)) int soft_core(void) {
+    int id;
+    __asm__("csrr %0, mhartid" : "=r"(id));
+    return id;
+}
 #elif defined(SOFT_RASTER_HOST_CORES)
 /* a desktop shell running two workers says which one each thread is */
 extern __thread int psyz_host_core;
@@ -334,6 +343,9 @@ typedef struct {
 #define SOFT_RASTER_IRAM
 #endif
 
+/* tex_from's memo (below) is valid while this stands still: the palette
+ * caches flushed move it */
+static volatile unsigned tex_gen = 1;
 #ifndef SOFT_CLUT_CACHE_CAPS
 #define SOFT_CLUT_CACHE_CAPS MALLOC_CAP_INTERNAL /* where the board keeps the CLUT cache */
 #endif
@@ -407,6 +419,7 @@ static u8 clut_cache_next_c[2];
 static void clut_cache_flush(void) {
     /* both cores': a VRAM block operation executed on one worker (MoveImage
      * between barriers) invalidates the other's cached palettes too */
+    tex_gen++;
     for (int c = 0; c < 2; c++) {
         for (int i = 0; i < 8; i++) {
             clut_cache_key_c[c][i] = 0xFFFF;
@@ -444,6 +457,7 @@ void Draw_FreeCaches(void) {
 static unsigned mclut_gen; /* (below) */
 void Draw_FlushCaches(void) {
     mclut_gen++; /* the modulated palettes, built from what VRAM held */
+    tex_gen++;
 #ifdef SOFT_TILED_TEX
     tex_dirty_all();
 #else
@@ -554,7 +568,30 @@ void Draw_SetTextureWindowE2(unsigned int e2) {
     tw.vor = (oy & my) << 3;
 }
 
+/* the last page and palette each core set up: consecutive triangles mostly
+ * share them, and the setup (palette cache lookup, window, pointers) cost
+ * ~300 cycles a triangle */
+typedef struct {
+    unsigned gen;
+    u16 tpage, clut;
+    int fb; /* it samples the frame buffer */
+    Tex t;
+} TexMemo;
+static TexMemo tex_memo_c[2];
 static inline Tex tex_from(u16 tpage, u16 clut) {
+#ifndef SOFT_TILED_TEX
+    const int core = soft_core();
+    TexMemo* const m = &tex_memo_c[core];
+    const TexWindow* const w = &tw_c[core];
+    const unsigned gen = tex_gen;
+    if (m->gen == gen && m->tpage == tpage && m->clut == clut && m->t.umask == w->uand &&
+        m->t.uor == w->uor && m->t.vmask == w->vand && m->t.vor == w->vor) {
+        if (m->fb) {
+            psyz_fb_texture_seen = 1;
+        }
+        return m->t;
+    }
+#endif
     Tex t;
     int px = (tpage & 0xF) * 64;         // halfword units
     int py = ((tpage >> 4) & 1) * 256;
@@ -581,6 +618,13 @@ static inline Tex tex_from(u16 tpage, u16 clut) {
     if (t.bpp <= 1) {
         t.clut = (u16*)clut_cached(clut, t.clut, t.bpp == 0 ? 16 : 256);
     }
+#endif
+#ifndef SOFT_TILED_TEX
+    m->gen = gen; /* (as read before: a flush meanwhile leaves it stale) */
+    m->tpage = tpage;
+    m->clut = clut;
+    m->fb = t.bpp >= 2 && py == 0 && px < 640;
+    m->t = t;
 #endif
     return t;
 }
@@ -966,9 +1010,11 @@ typedef struct {
     const u16* lut; // flat modulation: [0..31] r, [32..63] g<<5, [64..95] b<<10
 } TexSpan;
 
+/* plain: no texture window and no mask bit (the row loops; the dispatch
+ * handles both) */
 static inline __attribute__((always_inline)) void tex_span_body(
     const Tex* t, const TexSpan* sp, const int bpp, const int gouraud,
-    const int semi, const int modulate, const int clamp) {
+    const int semi, const int modulate, const int clamp, const int plain) {
     u16* __restrict dst = sp->dst;
     const u16* __restrict page = t->page;
     const int tbase = t->tbase;
@@ -984,11 +1030,11 @@ static inline __attribute__((always_inline)) void tex_span_body(
     attr_t ri = sp->ri, gi = sp->gi, bi = sp->bi;
     const attr_t rdx = sp->rdx, gdx = sp->gdx, bdx = sp->bdx;
     const u16* __restrict lut = sp->lut;
-    const int mchk = st.mask_check;
-    const u16 mor = st.mask_or;
+    const int mchk = plain ? 0 : st.mask_check;
+    const u16 mor = plain ? 0 : st.mask_or;
     for (int n = sp->n; n > 0; n--, dst++, ui += udx, vi += vdx) {
-        const int u = (ATTR_INT(ui) & umask) | uor;
-        const int v = (ATTR_INT(vi) & vmask) | vor;
+        const int u = plain ? ATTR_INT(ui) : (ATTR_INT(ui) & umask) | uor;
+        const int v = plain ? ATTR_INT(vi) : (ATTR_INT(vi) & vmask) | vor;
         u16 texel;
         if (bpp == 0) {
             const u16 hw = TEX_HW(tbase, page, u >> 2, v);
@@ -1054,7 +1100,7 @@ static inline __attribute__((always_inline)) void tex_span_body(
 
 #define TEX_SPAN_CASE(bpp, g, s, m, c)                                         \
     case ((c) << 5) | ((bpp) << 3) | ((g) << 2) | ((s) << 1) | (m):            \
-        tex_span_body(t, sp, bpp, g, s, m, c);                                 \
+        tex_span_body(t, sp, bpp, g, s, m, c, 0);                              \
         break;
 #define TEX_SPAN_CASES_BPP(bpp)                                                \
     TEX_SPAN_CASE(bpp, 0, 0, 0, 0) TEX_SPAN_CASE(bpp, 0, 0, 1, 0)              \
@@ -1364,13 +1410,13 @@ static inline __attribute__((always_inline)) void tex_rows_body(
             sp.gdx = q->gdx;
             sp.bdx = q->bdx;
             if (clamp) {
-                tex_span_body(t, &sp, bpp, 1, semi, 1, 1);
+                tex_span_body(t, &sp, bpp, 1, semi, 1, 1, 1);
             } else {
-                tex_span_body(t, &sp, bpp, 1, semi, 1, 0);
+                tex_span_body(t, &sp, bpp, 1, semi, 1, 0, 1);
             }
         } else {
             sp.ri = sp.gi = sp.bi = sp.rdx = sp.gdx = sp.bdx = 0;
-            tex_span_body(t, &sp, bpp, 0, semi, modulate, 0);
+            tex_span_body(t, &sp, bpp, 0, semi, modulate, 0, 1);
         }
     }
 }
@@ -1379,38 +1425,33 @@ static inline __attribute__((always_inline)) void tex_rows_body(
  * or 0x10000 for a transparent texel. One load per pixel instead of the
  * palette's and the three channel tables'. Exactly put_texel's pixels. */
 static inline __attribute__((always_inline)) void tex_span_pre4(
-    const Tex* t, const TexSpan* sp, const uint32_t* __restrict mclut, const int semi) {
+    const Tex* t, const TexSpan* sp, const uint32_t* __restrict mclut, const int semi, const int win) {
     u16* __restrict dst = sp->dst;
     const u16* __restrict page = t->page;
     const int tbase = t->tbase;
-    const int vshift = TEX_VSHIFT(t), umask = t->umask, vmask = t->vmask;
-    const int uor = t->uor, vor = t->vor;
+    const int vshift = TEX_VSHIFT(t);
+    const int umask = t->umask, vmask = t->vmask, uor = t->uor, vor = t->vor;
     (void)page; (void)tbase; (void)vshift;
     const int abr = t->abr;
     attr_t ui = sp->ui, vi = sp->vi;
     const attr_t udx = sp->udx, vdx = sp->vdx;
-    const int mchk = st.mask_check;
-    const u16 mor = st.mask_or;
     for (int n = sp->n; n > 0; n--, dst++, ui += udx, vi += vdx) {
-        const int u = (ATTR_INT(ui) & umask) | uor;
-        const int v = (ATTR_INT(vi) & vmask) | vor;
+        const int u = win ? (ATTR_INT(ui) & umask) | uor : ATTR_INT(ui);
+        const int v = win ? (ATTR_INT(vi) & vmask) | vor : ATTR_INT(vi);
         const u16 hw = TEX_HW(tbase, page, u >> 2, v);
         const uint32_t e = mclut[(hw >> ((u & 3) << 2)) & 0xF];
         if (e & 0x10000) {
             continue;
         }
-        if (mchk && (*dst & 0x8000)) {
-            continue;
-        }
         if (semi && (e & 0x8000)) {
-            *dst = blend5551(*dst, e & 0x1F, (e >> 5) & 0x1F, (e >> 10) & 0x1F, abr) | 0x8000 | mor;
+            *dst = blend5551(*dst, e & 0x1F, (e >> 5) & 0x1F, (e >> 10) & 0x1F, abr) | 0x8000;
         } else {
-            *dst = (u16)e | mor;
+            *dst = (u16)e;
         }
     }
 }
 static inline __attribute__((always_inline)) void tex_rows_pre4(const Tex* t, const TriRows* q,
-                                                                const int semi) {
+                                                                const int semi, const int win) {
     TriEdges e = q->e;
     attr_t urow = q->urow, vrow = q->vrow;
     const uint32_t* mclut = (const uint32_t*)q->lut;
@@ -1433,11 +1474,15 @@ static inline __attribute__((always_inline)) void tex_rows_pre4(const Tex* t, co
         sp.vi = vrow + (attr_t)xl * q->vdx;
         sp.udx = q->udx;
         sp.vdx = q->vdx;
-        tex_span_pre4(t, &sp, mclut, semi);
+        tex_span_pre4(t, &sp, mclut, semi, win);
     }
 }
-SOFT_SPAN_IRAM static void tex_rows_pre4_0(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 0); }
-SOFT_SPAN_IRAM static void tex_rows_pre4_1(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 1); }
+SOFT_SPAN_IRAM static void tex_rows_pre4_0(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 0, 0); }
+SOFT_SPAN_IRAM static void tex_rows_pre4_1(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 1, 0); }
+/* ...inside a texture window (TPM's tiled surfaces: 15% of its textured
+ * triangles, all of them this case) */
+SOFT_SPAN_IRAM static void tex_rows_pre4w_0(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 0, 1); }
+SOFT_SPAN_IRAM static void tex_rows_pre4w_1(const Tex* t, const TriRows* q) { tex_rows_pre4(t, q, 1, 1); }
 /* the modulated palettes, per core; any VRAM write (uploads, moves, fills)
  * moves the generation and drops them all */
 static unsigned mclut_gen = 1;
@@ -1478,9 +1523,12 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #if defined(ESP_PLATFORM) && defined(SOFT_RASTER_PROF_SPANS)
     uint32_t pt_c = pt_t0, pt_ci = pt_t0_i;
 #endif
+    /* the core's drawing state, reached once (see soft_core) */
+    const int cid = soft_core();
+    const SoftState* const S = &st_c[cid];
     const SV* const sv[3] = {a, b, c};
-    const int px[3] = {a->x + st.ox, b->x + st.ox, c->x + st.ox};
-    const int py[3] = {a->y + st.oy, b->y + st.oy, c->y + st.oy};
+    const int px[3] = {a->x + S->ox, b->x + S->ox, c->x + S->ox};
+    const int py[3] = {a->y + S->oy, b->y + S->oy, c->y + S->oy};
 
     if (psyz_bench_skip == 3) return;
     /* the planes start at the leftmost vertex; among equals the console takes
@@ -1507,12 +1555,12 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
             shown--;
             printf("[rast] vram %p g_RawVram %p ofs %d,%d clip %d,%d..%d,%d "
                    "tri %d,%d %d,%d %d,%d\n",
-                   (void*)vram, (void*)g_RawVram, st.ox, st.oy,
-                   st.x0, st.y0, st.x1, st.y1, px[0], py[0], px[1], py[1], px[2], py[2]);
+                   (void*)vram, (void*)g_RawVram, S->ox, S->oy,
+                   S->x0, S->y0, S->x1, S->y1, px[0], py[0], px[1], py[1], px[2], py[2]);
         }
         /* classify: is the world missing because it lands outside the screen,
          * or because it projects to sub-pixel size? */
-        if (maxx < st.x0 || minx > st.x1 || y2 < st.y0 || y0 > st.y1) {
+        if (maxx < S->x0 || minx > S->x1 || y2 < S->y0 || y0 > S->y1) {
             psyz_tri_off++;
         } else if ((maxx - minx) < 2 && (y2 - y0) < 2) {
             psyz_tri_tiny++;
@@ -1548,10 +1596,10 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     }
     /* rows y0 .. y2 - 1 and columns minx .. maxx - 1 at most, clipped to the
      * draw area and this worker's band */
-    const int ylo = y0 > st.y0 ? y0 : st.y0;
-    const int yhi = y2 - 1 < st.y1 ? y2 - 1 : st.y1;
-    const int cx0 = minx > st.x0 ? minx : st.x0;
-    const int cx1 = maxx - 1 < st.x1 ? maxx - 1 : st.x1;
+    const int ylo = y0 > S->y0 ? y0 : S->y0;
+    const int yhi = y2 - 1 < S->y1 ? y2 - 1 : S->y1;
+    const int cx0 = minx > S->x0 ? minx : S->x0;
+    const int cx1 = maxx - 1 < S->x1 ? maxx - 1 : S->x1;
     if (ylo > yhi || cx0 > cx1) {
         return;
     }
@@ -1609,11 +1657,11 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
      * changes (a 96-entry rebuild cost more than drawing a small triangle) */
     static u16 mod_lut_c[2][96];
     static int mod_key_c[2] = {-1, -1};
-    u16* const mod_lut = mod_lut_c[soft_core()];
+    u16* const mod_lut = mod_lut_c[cid];
     if (textured && tex_mode && !gouraud) {
         const int key = a->r | (a->g << 8) | (a->b << 16);
-        if (key != mod_key_c[soft_core()]) {
-            mod_key_c[soft_core()] = key;
+        if (key != mod_key_c[cid]) {
+            mod_key_c[cid] = key;
             for (int i = 0; i < 32; i++) {
                 mod_lut[i] = (u16)mod5(i, a->r);
                 mod_lut[32 + i] = (u16)(mod5(i, a->g) << 5);
@@ -1717,7 +1765,19 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
 #endif
     PSLOT_T0(pl_t0);
     if (psyz_bench_skip == 2) return;
-    if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4) {
+#ifdef SOFT_RASTER_PROF_SPANS
+    if (textured && (psyz_bench_skip == 9 || psyz_bench_skip == 10) && psyz_bench_page) {
+        t.page = psyz_bench_page; /* (timing only: 4 rows of texels in internal RAM) */
+        t.vmask = 3;
+        t.vor &= 3;
+    }
+#endif
+    /* the row loops draw without the mask bit, and only the pre-modulated
+     * palette's handles a texture window; the rest take the per-row dispatch */
+    const int win = textured && (t.umask != 0xFF || t.vmask != 0xFF || (t.uor | t.vor));
+    const int pre4 = textured && t.bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1;
+    if (textured && psyz_tex_rows && psyz_bench_skip != 1 && psyz_bench_skip != 4 && !(S->mask_or | S->mask_check) &&
+        (!win || pre4)) {
         TriRows q;
         q.e = e;
         q.urow = urow; q.vrow = vrow; q.rrow = rrow; q.grow = grow; q.brow = brow;
@@ -1730,17 +1790,9 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
         q.prof = prof_acc;
 #endif
         const int bpp = t.bpp > 2 ? 2 : t.bpp;
-#ifdef SOFT_RASTER_PROF_SPANS
-        if ((psyz_bench_skip == 9 || psyz_bench_skip == 10) && psyz_bench_page) {
-            t.page = psyz_bench_page; /* (timing only: 4 rows of texels in internal RAM) */
-            t.vmask = 3;
-            t.vor &= 3;
-        }
-#endif
-        if (bpp == 0 && tex_mode && !gouraud && psyz_tex_rows == 1) {
-            const int core_id = soft_core();
-            uint32_t* mc = mclut_c[core_id];
-            unsigned* key = mclut_key_c[core_id];
+        if (pre4) {
+            uint32_t* mc = mclut_c[cid];
+            unsigned* key = mclut_key_c[cid];
             const unsigned ck = (unsigned)a->r | ((unsigned)a->g << 8) | ((unsigned)a->b << 16);
             if (key[0] != mclut_gen || key[1] != clut || key[2] != ck) {
                 key[0] = mclut_gen;
@@ -1754,7 +1806,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
                 }
             }
             q.lut = (const u16*)mc;
-            (semi ? tex_rows_pre4_1 : tex_rows_pre4_0)(&t, &q);
+            (win ? (semi ? tex_rows_pre4w_1 : tex_rows_pre4w_0) : (semi ? tex_rows_pre4_1 : tex_rows_pre4_0))(&t, &q);
             PCASE_ADD(32 | (semi ? 2 : 0) | 1);
             return;
         }
@@ -1765,7 +1817,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     // Fast path for the dominant WRP case: opaque untextured spans (the big
     // gouraud background quads). The inner loop steps only RGB and writes
     // pixel pairs with 32-bit stores; pixels are those of the generic loop.
-    if (!textured && !semi && !MASK_ACTIVE()) {
+    if (!textured && !semi && !(S->mask_or | S->mask_check)) {
         const attr_t fr = gouraud ? 0 : (attr_t)a->r << 24, fg = gouraud ? 0 : (attr_t)a->g << 24,
                      fb = gouraud ? 0 : (attr_t)a->b << 24;
         for (int y = e.y0; y <= e.y1; y++, rrow += rdy, grow += gdy, brow += bdy) {
@@ -1846,7 +1898,7 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
                 g8 = ATTR_INT(gi);
                 b8 = ATTR_INT(bi);
             }
-            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage >> 5) & 3);
+            put_flat(&row[x], r8, g8, b8, semi, (cur_tpage_c[cid] >> 5) & 3);
         }
     }
     PSLOT_ADD(textured ? PSLOT_TEX_GEN : PSLOT_FLAT_GEN, pl_t0, prof_acc[1]);
