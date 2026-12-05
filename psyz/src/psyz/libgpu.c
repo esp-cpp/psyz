@@ -336,7 +336,7 @@ static void psyz_replay_bench(void) {
             break; /* the newest: the comparison and timing below */
         }
         {
-            extern int psyz_edge_dda, psyz_grad_float, psyz_mip_enable;
+            extern int psyz_tex_rows, psyz_mip_enable;
             FILE* v = fopen("/sdcard/mgs_vram.bin", "rb");
             char path[48];
             if (v) {
@@ -344,8 +344,7 @@ static void psyz_replay_bench(void) {
                 fclose(v);
             }
             Draw_FlushCaches();
-            psyz_grad_float = 0;
-            psyz_edge_dda = 0;
+            psyz_tex_rows = 0;
             psyz_mip_enable = 0;
             {
                 int off = 0;
@@ -356,8 +355,7 @@ static void psyz_replay_bench(void) {
                 }
                 psyz_wait_raster();
             }
-            psyz_grad_float = 1;
-            psyz_edge_dda = 1;
+            psyz_tex_rows = 1;
             snprintf(path, sizeof path, "/sdcard/mgs_cmp_f%d.bin", k);
             v = fopen(path, "wb");
             if (v) {
@@ -376,9 +374,10 @@ static void psyz_replay_bench(void) {
          * the two display buffers (640x256). VRAM is reloaded from the dump
          * before every rendering. The display regions are written to the
          * card for inspection. */
-        extern int psyz_edge_dda, psyz_grad_float, psyz_mip_enable;
-        static const char* const names[5] = {"reference", "float gradients", "dda edges",
-                                             "two workers", "one worker (float + dda)"};
+        extern int psyz_tex_rows, psyz_mip_enable;
+        static const char* const names[5] = {"reference (per-row dispatch)", "row loops",
+                                             "row loops + modulated palettes", "two workers",
+                                             "one worker"};
         u16* ref = heap_caps_malloc(640u * 256u * 2u, MALLOC_CAP_SPIRAM);
         u16* two = heap_caps_malloc(640u * 256u * 2u, MALLOC_CAP_SPIRAM);
         for (int m = 0; m < 5 && ref; m++) {
@@ -389,13 +388,8 @@ static void psyz_replay_bench(void) {
             fread(g_RawVram, 2, 1024u * 512u, f);
             fclose(f);
             Draw_FlushCaches();
-            psyz_grad_float = (m == 1 || m >= 3);
-            psyz_edge_dda = (m == 2 || m >= 3);
+            psyz_tex_rows = m == 0 ? 0 : m == 1 ? 2 : 1;
             psyz_mip_enable = 0;
-            {
-                extern int psyz_grad_check;
-                psyz_grad_check = (m == 1) ? 12 : 0;
-            }
             {
                 int off = 0;
                 for (int b = 0; b < h.nb; b++) {
@@ -457,8 +451,7 @@ static void psyz_replay_bench(void) {
         }
         free(ref);
         free(two);
-        psyz_grad_float = 1;
-        psyz_edge_dda = 1;
+        psyz_tex_rows = 1;
         psyz_mip_enable = 0;
     }
     f = fopen("/sdcard/mgs_vram.bin", "rb");
