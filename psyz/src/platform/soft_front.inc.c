@@ -27,6 +27,8 @@
 //
 // Coordinates here count from the draw area's corner.
 
+#include <stddef.h>
+
 #define FRONT_W 320 /* the largest area; anything else is drawn in order */
 #define FRONT_H 256
 #define FRONT_STRIDE (FRONT_W / 32)
@@ -57,19 +59,28 @@ typedef struct {
 #define RUN_AT(r) ((r) & 0x3FFFF)
 #define RUN_N(r) ((int)((r) >> 18))
 
-/* A palette with the light of a flat primitive in it, or as it is (0x808080).
+/* A palette with the light of a flat primitive in it, or as it is (0x808080), or
+ * as it is with its bits turned (for light from the corners: FRONT_LIT_LIGHT).
  * They stay from list to list; in each the first use looks whether VRAM still
  * has the same one. */
 typedef struct {
-    u32 clut, light; // light: with bit 24 set (0: nothing here yet)
-    u32 list;        // the last list it was looked at in
-    u32 was[8];      // what was in VRAM
     u16 pixel[16];
+    u16 far1; // pixel[0] once more, at byte 32, 64 and 96: a texel 0 that knows how
+              // far the next other one is (front_far_make) looks for its colour there
     u8 zero; // it has an entry that is not drawn
     u8 stp;  // its entries blend: 0 none, 1 all, 2 some
+    u32 was[7]; // what was in VRAM ...
+    u16 far2;
     u8 black; // a pixel to draw is 0, too, as those that are not: only the texel tells
     u8 r, g, b; // as it is: the most of each colour
+    u16 pad;
+    u32 was7; // ... and the last of it
+    u32 clut, light; // light: with bit 24 set (0: nothing here yet)
+    u32 list;        // the last list it was looked at in
+    u32 pad2[2];
+    u16 far3;
 } FrontPal;
+_Static_assert(offsetof(FrontPal, far1) == 32 && offsetof(FrontPal, far2) == 64 && offsetof(FrontPal, far3) == 96, "FrontPal");
 #define FRONT_PALS 256
 /* what an arena starts with, and keeps */
 typedef struct {
@@ -94,6 +105,7 @@ typedef struct FrontTri {
     u16 top; // light from the corners: the top bit of what is drawn
     u8 textured, semi;
     u8 solid; // every pixel of its runs will be drawn
+    u8 two;   // the light's green is its red: there is no plane for it
     FrontFn fn;
     int n; // blended: so many runs are before this in the arena
 } FrontTri;
@@ -145,27 +157,32 @@ typedef struct {
 } FrontEdges;
 #define FRONT_X(x) (((x) + 1) * (1 << 19) - 512)
 
+/* What a primitive's runs are for. All of its pixels will be drawn: they are
+ * taken from the bits. It has holes: none is taken yet, and no run goes over a
+ * word's end, as each run's bits are put together then. It is blended: neither. */
+enum { WALK_SOLID, WALK_HOLES, WALK_BLEND };
+
 /* a row that goes over more than one word of the bits (from q on) */
-static inline __attribute__((always_inline)) u32* front_wide(u32* q, u32 row, u32 l, u32 r, u32* rp, const u32 mark) {
+static __attribute__((noinline)) u32* front_wide(u32* q, u32 row, u32 l, u32 r, u32* rp, const int kind) {
     u32 words = (r - 1) / 32 - l / 32;
     u32 bits = ~0u << (l & 31), from = row + l;
     u32 at = ~0u; /* all is open from here to where the loop is (~0: nothing is) */
     for (;;) {
         const u32 was = *q, open = bits & was;
         if (open == bits) {
-            *q = was ^ (open & mark);
+            if (kind == WALK_SOLID) *q = was ^ open;
             if (at == ~0u) at = from;
         } else {
             if (at != ~0u) *rp++ = RUN(at, from - at);
             at = ~0u;
             if (open) {
-                *q = was ^ (open & mark);
+                if (kind == WALK_SOLID) *q = was ^ open;
                 rp = front_bits(rp, open, from & ~31);
             }
         }
         if (!words) break;
         from = (from | 31) + 1;
-        if (!mark && at != ~0u) {
+        if (kind == WALK_HOLES && at != ~0u) {
             *rp++ = RUN(at, from - at);
             at = ~0u;
         }
@@ -176,48 +193,75 @@ static inline __attribute__((always_inline)) u32* front_wide(u32* q, u32 row, u3
     return rp;
 }
 
-/* The runs that are left of a triangle's rows. mark: ~0 to take their pixels
- * (all of them will be drawn), else 0; then no run goes over a word's end.
- * clip: there are columns outside the area. */
-static __attribute__((noinline)) u32* front_walk(const Front* F, const FrontEdges* e, u32* rp, const u32 mark, const int clip) {
+/* The runs that are left of a triangle's rows. clip: there are columns outside
+ * the area. */
+static inline __attribute__((always_inline)) u32* front_walk_body(const Front* F, const FrontEdges* e, u32* rp, const int clip,
+                                                                  const int kind) {
     int y = e->y0, xl = e->x[0], xr = e->x[1], dl = e->dx[0], dr = e->dx[1];
     int stop = e->ty < e->y1 ? e->ty : e->y1;
     u32* m = F->left + y * FRONT_STRIDE;
     u32 row = (u32)y << 10;
-rows:
-    do {
-        int l = xl >> 19, r = xr >> 19;
-        xl += dl;
-        xr += dr;
-        if (clip) {
-            l = l < 0 ? 0 : l;
-            r = r > F->w ? F->w : r;
-        }
-        if (l < r) {
-            u32* const q = (u32*)((u8*)m + (l >> 3 & ~3));
-            if ((u32)(l ^ (r - 1)) >> 5) {
-                rp = front_wide(q, row, (u32)l, (u32)r, rp, mark);
-            } else {
-                const u32 bits = (~0u << (l & 31)) & (~0u >> (-r & 31)), was = *q, open = bits & was;
-                if (open) {
-                    *q = was ^ (open & mark);
-                    if (open == bits) *rp++ = RUN(row + l, r - l);
-                    else rp = front_bits(rp, open, row + (l & ~31));
+    for (;;) {
+        const u32 last = (u32)stop << 10;
+        do {
+            int l = xl >> 19, r = xr >> 19;
+            xl += dl;
+            xr += dr;
+            if (clip) {
+                l = l < 0 ? 0 : l;
+                r = r > F->w ? F->w : r;
+            }
+            const int n = r - l;
+            if (n > 0) {
+                u32* const q = (u32*)((u8*)m + (l >> 3 & ~3));
+                const u32 was = *q;
+                if ((l & 31) + n <= 32) {
+                    const u32 bits = ~0u >> (-n & 31) << (l & 31);
+                    if (!(bits & ~was)) {
+                        if (kind == WALK_SOLID) *q = was ^ bits;
+                        *rp++ = RUN(row + l, n);
+                    } else {
+                        const u32 open = bits & was;
+                        if (kind == WALK_SOLID) *q = was ^ open;
+                        if (open) rp = front_bits(rp, open, row + (l & ~31));
+                    }
+                } else {
+                    const u32 from = ~0u << (l & 31), to = ~0u >> (-r & 31);
+                    if (n <= 32 && !(from & ~was) && !(to & ~q[1])) { /* (mostly) */
+                        if (kind == WALK_SOLID) {
+                            *q = was ^ from;
+                            q[1] ^= to;
+                        }
+                        if (kind == WALK_HOLES) {
+                            const int first = 32 - (l & 31);
+                            *rp++ = RUN(row + l, first);
+                            *rp++ = RUN(row + l + first, n - first);
+                        } else {
+                            *rp++ = RUN(row + l, n);
+                        }
+                    } else {
+                        rp = front_wide(q, row, (u32)l, (u32)r, rp, kind);
+                    }
                 }
             }
-        }
-        m += FRONT_STRIDE;
-        row += 1024;
-    } while (row < (u32)stop << 10);
-    if (stop < e->y1) { /* the corner in the middle */
-        stop = e->y1;
+            m += FRONT_STRIDE;
+            row += 1024;
+        } while (row < last);
+        if (stop >= e->y1) return rp;
+        stop = e->y1; /* the corner in the middle */
         if (e->s) xr = e->turn_x, dr = e->turn_dx;
         else xl = e->turn_x, dl = e->turn_dx;
-        goto rows;
     }
-    return rp;
 }
-
+static __attribute__((noinline)) u32* front_walk_solid(const Front* F, const FrontEdges* e, u32* rp, const int clip) {
+    return front_walk_body(F, e, rp, clip, WALK_SOLID);
+}
+static __attribute__((noinline)) u32* front_walk_holes(const Front* F, const FrontEdges* e, u32* rp, const int clip) {
+    return front_walk_body(F, e, rp, clip, WALK_HOLES);
+}
+static __attribute__((noinline)) u32* front_walk_blend(const Front* F, const FrontEdges* e, u32* rp, const int clip) {
+    return front_walk_body(F, e, rp, clip, WALK_BLEND);
+}
 /* whether anything is left of a box: rows y0 .. y1 - 1, columns l .. r - 1 */
 static inline __attribute__((always_inline)) int front_open(const Front* F, int l, int r, int y0, int y1) {
     const int k0 = l >> 5, k1 = (r - 1) >> 5;
@@ -255,6 +299,12 @@ static const u8* front_page[32]; /* by texture page: where it is, or NULL */
 static u8 front_valid[32];       /* its 8 blocks of 32 rows that are what VRAM has */
 static u8 front_slot[32];        /* by slot: whose page is there (+ 1) */
 static u32 front_used[32];       /* ... and the last list that wanted it */
+/* Most of what a texture with holes covers is holes. A texel 0 has two bits
+ * more in its byte (5 and 6): 1, 2 or 3 if there are only texels 0 around it as
+ * far as 1, 3 or 7 texels, so that a row can jump over them. */
+enum { FAR_NO, FAR_ASKED, FAR_MADE };
+static u8 front_far[32];         /* by texture page: whether its texels have them */
+static u32 front_calm[32];       /* not before then: it was just written to */
 
 /* memory for the pages, and nothing in them */
 void Draw_FrontTexels(void* memory, int pages) {
@@ -263,6 +313,7 @@ void Draw_FrontTexels(void* memory, int pages) {
     memset(front_page, 0, sizeof front_page);
     memset(front_valid, 0, sizeof front_valid);
     memset(front_slot, 0, sizeof front_slot);
+    memset(front_far, 0, sizeof front_far);
 }
 /* whether a palette of so many colours has something in there */
 static inline int front_over(unsigned clut, int colours, int x, int y, int w, int h) {
@@ -322,9 +373,55 @@ static __attribute__((noinline)) void front_unpack(int page, int block, u8* to) 
         }
     }
 }
+/* the texels' distances in a page. A square of 2 * r + 1 texels is empty around
+ * another one that is d away in each direction and here: then one of
+ * 2 * (r + d) + 1 is (d at most 2 * r + 1). The page goes on at its other side. */
+static __attribute__((noinline)) void front_far_make(u8* page) {
+    static u32 bits[2][256][8]; /* one a texel */
+    u32(*from)[8] = bits[0], (*to)[8] = bits[1];
+    u32* t = (u32*)page;
+    for (int y = 0; y < 256; y++)
+        for (int x = 0; x < 8; x++) {
+            u32 m = 0;
+            for (int k = 0; k < 32; k += 4) {
+                const u32 none = (0x20202020 - *t++) & 0x20202020; /* (a byte is at most 30) */
+                if (none) m |= (none * 0x00204081 >> 26 & 15) << k;
+            }
+            from[y][x] = m;
+        }
+    for (int d = 1; d <= 4; d *= 2) { /* 1, 3 and 7 far */
+        for (int y = 0; y < 256; y++) {
+            u32* const row = from[y];
+            u32 before = row[7];
+            const u32 first = row[0];
+            for (int k = 0; k < 8; k++) {
+                const u32 a = row[k], after = k < 7 ? row[k + 1] : first;
+                row[k] = a & (a << d | before >> (32 - d)) & (a >> d | after << (32 - d));
+                before = a;
+            }
+        }
+        u32 any = 0;
+        t = (u32*)page;
+        for (int y = 0; y < 256; y++)
+            for (int k = 0; k < 8; k++, t += 8) {
+                const u32 m = to[y][k] = from[y][k] & from[(y - d) & 255][k] & from[(y + d) & 255][k];
+                any |= m;
+                for (int i = 0; m >> i; i += 4) {
+                    t[i / 4] += ((m >> i & 15) * 0x00204081 & 0x01010101) << 5;
+                    if (i == 28) break;
+                }
+            }
+        if (!any) return; /* (nor any further) */
+        u32(*const q)[8] = from;
+        from = to;
+        to = q;
+    }
+}
 /* A primitive of list number `list` has this texture page. 0: all pages are
- * this list's already: draw what there is of it first. */
-int Draw_FrontPage(int tpage, u32 list) {
+ * this list's already: draw what there is of it first. `frame` counts what the
+ * game sends for a picture, which can be many lists: distances take a while to
+ * make (a few hundred thousand instructions), and are for one page a frame. */
+int Draw_FrontPage(int tpage, u32 list, u32 frame) {
     const int page = tpage & 31;
     if (tpage >> 7 & 3) return 1; /* (read from VRAM) */
     if (!front_page[page]) {
@@ -341,7 +438,19 @@ int Draw_FrontPage(int tpage, u32 list) {
     }
     u8* const to = front_texels + (front_page[page] - front_texels);
     front_used[(to - front_texels) / FRONT_PAGE] = list;
-    if (front_valid[page] == 0xFF) return 1;
+    if (front_valid[page] == 0xFF) {
+        static u32 made; /* the last frame one was for */
+        if (front_far[page] == FAR_ASKED && (s32)(frame - front_calm[page]) >= 0 && frame != made) {
+            front_far_make(to);
+            front_far[page] = FAR_MADE;
+            made = frame;
+        }
+        return 1;
+    }
+    if (front_far[page] == FAR_MADE) /* the distances reach over what is new */
+        for (u32 *t = (u32*)to, *e = t + FRONT_PAGE / 4; t < e; t++) *t &= 0x1E1E1E1E;
+    front_far[page] = FAR_NO;
+    front_calm[page] = front_valid[page] ? frame + 16 : frame; /* (a part of it is new: it may be so again soon) */
     for (int b = 0; b < 8; b++)
         if (!(front_valid[page] >> b & 1)) front_unpack(page, b, to);
     front_valid[page] = 0xFF;
@@ -354,6 +463,10 @@ int Draw_FrontPage(int tpage, u32 list) {
 // palette already) or with light from the corners. The rest goes a pixel at a
 // time (front_slow).
 
+/* No instruction: the compiler shall not know what x is from here on. At the end
+ * of a loop, that is how often it runs: it would work out what is left after it
+ * by multiplying, to save an addition a round, and most loops here have few. */
+#define FRONT_HIDE(x) __asm__("" : "+r"(x))
 /* a texel's colour in a palette */
 #define FRONT_TEXEL(ui, vi) (page[((vi) >> 24 << 8) + ((ui) >> 24)])
 #define FRONT_COLOUR(pal, texel) (*(const u16*)((const u8*)(pal) + (texel)))
@@ -366,6 +479,17 @@ int Draw_FrontPage(int tpage, u32 list) {
 #define FRONT_RUN_RGB                                                          \
     attr_t ri = T->r + at * rx + y * T->ry, gi = T->g + at * gx + y * T->gy,   \
            bi = T->b + at * bx + y * T->by;
+/* ... with `two`, for a light whose red and green are the same everywhere (most
+ * lights are such): the green's plane is not there */
+#define FRONT_RUN_LIGHT(at)                                                    \
+    attr_t ri = T->r + (at) * rx + y * T->ry, gi = two ? ri : T->g + (at) * gx + y * T->gy, \
+           bi = T->b + (at) * bx + y * T->by;
+#define FRONT_NEXT                                                             \
+    ui += ux;                                                                  \
+    vi += vx;                                                                  \
+    ri += rx;                                                                  \
+    gi = two ? ri : gi + gx;                                                   \
+    bi += bx;
 
 /* the bits of a run without holes: drawn */
 static inline __attribute__((always_inline)) void front_take(const Front* F, u32 run, u32 holes) {
@@ -404,9 +528,65 @@ static void front_flat(const Front* F, const FrontTri* T, const u32* r, const u3
     } while (r < end);
 }
 
+/* How many pixels of a row can be jumped at a hole, by the texel's byte (its
+ * bits 5 and 6): so many that the texture has not moved further than the
+ * distance, and the next. */
+typedef struct { u32 n[0x60 / 4 + 1]; } FrontFar;
+static inline __attribute__((always_inline)) void front_jumps(FrontFar* far, const FrontTri* T) {
+    const u32 ux = T->ux, vx = T->vx, u = (s32)ux < 0 ? 0u - ux : ux, v = (s32)vx < 0 ? 0u - vx : vx, most = u > v ? u : v;
+    const u32 eight = most ? (8u << 24) / most : 8u << 24;
+    far->n[0] = 1;
+    far->n[0x20 / 4] = (eight >> 3) + 1;
+    far->n[0x40 / 4] = (eight * 3 >> 3) + 1;
+    far->n[0x60 / 4] = (eight * 7 >> 3) + 1;
+}
+static inline __attribute__((always_inline)) u32 front_jump(const FrontFar* far, u32 texel) {
+    FRONT_HIDE(texel); /* (or it is worked out for the pixels that are drawn, too) */
+    return *(const u32*)((const u8*)far->n + (texel & 0x60));
+}
+/* a pixel's bit, by where it is in memory: a run's all differ, as it does not go
+ * over a word of the bits. front_drew puts them in their places. */
+static inline __attribute__((always_inline)) u32 front_pixel_bit(const u16* d) {
+    u32 k = (u32)(uintptr_t)d >> 1;
+    FRONT_HIDE(k); /* (and this for the holes) */
+    return 1u << (k & 31);
+}
+static inline __attribute__((always_inline)) void front_drew(const Front* F, u32 at, u32 drew) {
+    const int turn = (int)((uintptr_t)F->dst >> 1 & 31);
+    F->left[(at >> 10) * FRONT_STRIDE + ((at & 1023) >> 5)] ^= turn ? drew >> turn | drew << (32 - turn) : drew;
+}
+
 /* flat light with holes, and with a texture window (win) */
-static inline __attribute__((always_inline)) void front_holes_body(const Front* F, const FrontTri* T, const u32* r,
-                                                                   const u32* end, const int win) {
+static void front_flat_holes(const Front* F, const FrontTri* T, const u32* r, const u32* end) {
+    u16* const dst = F->dst;
+    const u8* const page = T->page;
+    const u16* const pal = T->pal;
+    const attr_t ux = T->ux, vx = T->vx;
+    FrontFar far;
+    front_jumps(&far, T);
+    do {
+        FRONT_RUN
+        u32 drew = 0;
+        const u16* const de = d + n;
+        do {
+            const u32 t = FRONT_TEXEL(ui, vi), p = FRONT_COLOUR(pal, t);
+            if (p) {
+                drew |= front_pixel_bit(d);
+                *d++ = (u16)p;
+                ui += ux;
+                vi += vx;
+            } else {
+                const u32 k = front_jump(&far, t);
+                d += k;
+                ui += k * ux;
+                vi += k * vx;
+            }
+        } while (d < de);
+        if (drew) front_drew(F, at, drew);
+    } while (r < end);
+}
+static inline __attribute__((always_inline)) void front_window_body(const Front* F, const FrontTri* T, const u32* r,
+                                                                    const u32* end, const int zero) {
     u16* const dst = F->dst;
     const u8* const page = T->page;
     const u16* const pal = T->pal;
@@ -416,33 +596,42 @@ static inline __attribute__((always_inline)) void front_holes_body(const Front* 
     const u32 ou = (e2 >> 10 & 31) << 27 & mu, ov = (e2 >> 15 & 31) << 27 & mv;
     do {
         FRONT_RUN
-        u32 holes = 0, bit = 1u << (at & 31);
         const u16* const de = d + n;
+        u32 drew = 0;
         do {
-            const u32 un = win ? (ui & ~mu) | ou : ui, vn = win ? (vi & ~mv) | ov : vi;
+            const u32 un = (ui & ~mu) | ou, vn = (vi & ~mv) | ov;
             const u32 p = FRONT_COLOUR(pal, FRONT_TEXEL(un, vn));
             ui += ux;
             vi += vx;
-            if (p) *d = (u16)p;
-            else holes |= bit;
-            bit <<= 1;
+            if (!zero) {
+                *d = (u16)p;
+            } else if (p) {
+                *d = (u16)p;
+                drew |= front_pixel_bit(d);
+            }
         } while (++d < de);
-        front_take(F, run, holes);
+        if (drew) front_drew(F, at, drew);
     } while (r < end);
 }
-static void front_flat_holes(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_holes_body(F, T, r, end, 0); }
-static void front_flat_window(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_holes_body(F, T, r, end, 1); }
+static void front_flat_window(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_window_body(F, T, r, end, 0); }
+static void front_flat_window_holes(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_window_body(F, T, r, end, 1); }
 
-/* a texel's three products with the light, each in its place << 7 (the bits
- * below it cut off): together a pixel. clamp: they can be more than 31. */
+/* A texel lit: its three colours times the light's (8 bits), >> 7. The palettes
+ * for this have their colours one bit further left (the top bit is at the
+ * right end), so that each product's upper half is a colour in its place, with
+ * the bits that are cut off below it. clamp: they can be more than 31. */
+#define FRONT_LIT_LIGHT 0x2808080u /* what such a palette is kept by */
+#define FRONT_LIT_TOP(t) ((t) << 15 & 0x8000)
+static inline __attribute__((always_inline)) u32 front_high(u32 a, u32 b) { return (u32)((uint64_t)a * b >> 32); }
 static inline __attribute__((always_inline)) u32 front_lit(u32 t, attr_t ri, attr_t gi, attr_t bi, const int clamp) {
-    u32 p = (t & 0x1F) * (ri >> 24), q = (t & 0x3E0) * (gi >> 24), s = (t & 0x7C00) * (bi >> 24);
+    u32 r = front_high(ri & 0xFF000000, t & 0x3E), g = front_high(gi & 0xFF000000, t & 0x7C0),
+        b = front_high(bi & 0xFF000000, t & ~0x7FFu);
     if (clamp) {
-        if (p > 0xFFF) p = 0xF80;
-        if (q > 0x1FFFF) q = 0x1F000;
-        if (s > 0x3FFFFF) s = 0x3E0000;
+        if (r > 0x1F) r = 0x1F;
+        if (g > 0x3FF) g = 0x3E0;
+        if (b > 0x7FFF) b = 0x7C00;
     }
-    return ((p & 0xF80) | (q & 0x1F000) | (s & 0x3E0000)) >> 7;
+    return r | (g & 0x3E0) | (b & 0x7C00);
 }
 
 /* Two pixels blended, all three colours at a time, in the low 15 bits (the top
@@ -463,32 +652,76 @@ static inline __attribute__((always_inline)) u32 front_blend(u32 back, u32 p, co
     return front_sum(back ^ 0x7FFF, p) ^ 0xFFFF;
 }
 
+/* half of each, for two pixels in a word */
+static inline __attribute__((always_inline)) u32 front_half2(u32 back, u32 p) {
+    return ((back & p) + (((back ^ p) & 0x7BDE7BDE) >> 1)) | 0x80008000;
+}
+
 static inline __attribute__((always_inline)) void front_flat_blend(const Front* F, const FrontTri* T, const u32* r,
                                                                    const u32* end, const int abr) {
     u16* const dst = F->dst;
     const u8* const page = T->page;
     const u16* const pal = T->pal;
     const attr_t ux = T->ux, vx = T->vx;
+    FrontFar far;
+    front_jumps(&far, T);
     do {
         FRONT_RUN
         const u16* const de = d + n;
         do {
-            const u32 p = FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi));
+            const u32 t = FRONT_TEXEL(ui, vi), p = FRONT_COLOUR(pal, t);
+            if (p) {
+                *d = (u16)front_blend(*d, p, abr);
+                d++;
+                ui += ux;
+                vi += vx;
+            } else {
+                const u32 k = front_jump(&far, t);
+                d += k;
+                ui += k * ux;
+                vi += k * vx;
+            }
+        } while (d < de);
+    } while (r < end);
+}
+/* half and half, all of the palette is drawn: two pixels a round */
+static void front_flat_half(const Front* F, const FrontTri* T, const u32* r, const u32* end) {
+    u16* const dst = F->dst;
+    const u8* const page = T->page;
+    const u16* const pal = T->pal;
+    const attr_t ux = T->ux, vx = T->vx;
+    do {
+        FRONT_RUN
+        const u16* pairs = d + n - 1; /* from here on there is no pair left */
+        if ((uintptr_t)d & 2) {
+            *d = (u16)front_blend(*d, FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), 0);
+            d++;
             ui += ux;
             vi += vx;
-            if (p) *d = (u16)front_blend(*d, p, abr);
-        } while (++d < de);
+        }
+        while (d < pairs) {
+            FRONT_HIDE(pairs);
+            const u32 i0 = FRONT_TEXEL(ui, vi);
+            ui += ux;
+            vi += vx;
+            const u32 i1 = FRONT_TEXEL(ui, vi);
+            ui += ux;
+            vi += vx;
+            const u32 p0 = FRONT_COLOUR(pal, i0), p1 = FRONT_COLOUR(pal, i1);
+            *(u32*)d = front_half2(*(const u32*)d, p0 | p1 << 16);
+            d += 2;
+        }
+        if (d == pairs) *d = (u16)front_blend(*d, FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), 0);
     } while (r < end);
 }
 static void front_flat_blend0(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_flat_blend(F, T, r, end, 0); }
 static void front_flat_blend1(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_flat_blend(F, T, r, end, 1); }
 static void front_flat_blend2(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_flat_blend(F, T, r, end, 2); }
 
-/* light from the corners: all of the palette is drawn; with holes; all of it
- * blended half and half */
-enum { RGB_SOLID, RGB_HOLES, RGB_BLEND0 };
-static inline __attribute__((always_inline)) void front_rgb_body(const Front* F, const FrontTri* T, const u32* r,
-                                                                 const u32* end, const int kind) {
+/* light from the corners, all of the palette is drawn: over what is there, or
+ * half and half with it, two pixels a round */
+static inline __attribute__((always_inline)) void front_rgb_solid(const Front* F, const FrontTri* T, const u32* r,
+                                                                  const u32* end, const int two, const int clamp) {
     u16* const dst = F->dst;
     const u8* const page = T->page;
     const u16* const pal = T->pal;
@@ -496,62 +729,107 @@ static inline __attribute__((always_inline)) void front_rgb_body(const Front* F,
     const u32 top = T->top;
     do {
         FRONT_RUN
-        FRONT_RUN_RGB
-        u32 holes = 0, bit = kind == RGB_HOLES ? 1u << (at & 31) : 0;
+        FRONT_RUN_LIGHT(at)
         const u16* const de = d + n;
         do {
             const u32 t = FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi));
-            ui += ux;
-            vi += vx;
-            if (kind != RGB_HOLES || t) {
-                const u32 p = front_lit(t, ri, gi, bi, 0);
-                *d = (u16)(kind == RGB_BLEND0 ? front_blend(*d, p, 0) : p | top);
-            } else {
-                holes |= bit;
-            }
-            bit <<= 1;
-            ri += rx;
-            gi += gx;
-            bi += bx;
+            *d = (u16)(front_lit(t, ri, gi, bi, clamp) | (clamp ? FRONT_LIT_TOP(t) : top));
+            FRONT_NEXT
         } while (++d < de);
-        if (kind == RGB_HOLES) front_take(F, run, holes);
     } while (r < end);
 }
-static void front_rgb(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_rgb_body(F, T, r, end, RGB_SOLID); }
-static void front_rgb_holes(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_rgb_body(F, T, r, end, RGB_HOLES); }
-static void front_rgb_blend0(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_rgb_body(F, T, r, end, RGB_BLEND0); }
-
-/* light from the corners that makes a colour more than 31 somewhere, or a
- * palette with the top bit in some of its colours: any of the three above */
-static void front_rgb_clamp(const Front* F, const FrontTri* T, const u32* r, const u32* end) {
+static inline __attribute__((always_inline)) void front_rgb_pairs(const Front* F, const FrontTri* T, const u32* r,
+                                                                  const u32* end, const int two, const int clamp) {
     u16* const dst = F->dst;
     const u8* const page = T->page;
     const u16* const pal = T->pal;
     const attr_t ux = T->ux, vx = T->vx, rx = T->rx, gx = T->gx, bx = T->bx;
-    const int semi = T->semi;
     do {
         FRONT_RUN
-        FRONT_RUN_RGB
-        u32 holes = 0, bit = 1u << (at & 31);
+        FRONT_RUN_LIGHT(at)
         const u16* const de = d + n;
-        do {
-            const u32 t = FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi));
-            ui += ux;
-            vi += vx;
-            if (t) {
-                const u32 q = front_lit(t, ri, gi, bi, 1);
-                *d = (u16)(semi ? front_blend(*d, q, 0) : q | (t & 0x8000));
-            } else {
-                holes |= bit;
-            }
-            bit <<= 1;
-            ri += rx;
-            gi += gx;
-            bi += bx;
-        } while (++d < de);
-        if (!semi) front_take(F, run, holes);
+        const u16* pairs = de - 1; /* from here on there is no pair left */
+        if ((uintptr_t)d & 2) {
+            *d = (u16)front_blend(*d, front_lit(FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), ri, gi, bi, clamp), 0);
+            d++;
+            FRONT_NEXT
+        }
+        while (d < pairs) {
+            FRONT_HIDE(pairs);
+            const u32 p0 = front_lit(FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), ri, gi, bi, clamp);
+            FRONT_NEXT
+            const u32 p1 = front_lit(FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), ri, gi, bi, clamp);
+            FRONT_NEXT
+            *(u32*)d = front_half2(*(const u32*)d, p0 | p1 << 16);
+            d += 2;
+        }
+        if (d == pairs) *d = (u16)front_blend(*d, front_lit(FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi)), ri, gi, bi, clamp), 0);
     } while (r < end);
 }
+
+/* light from the corners, with holes: over what is there, or half and half with
+ * it. clamp: it makes a colour more than 31 somewhere, or the palette has the
+ * top bit in some of its colours. The light is only worked out where a pixel is
+ * drawn. */
+static inline __attribute__((always_inline)) void front_rgb_body(const Front* F, const FrontTri* T, const u32* r,
+                                                                 const u32* end, const int two, const int half, const int clamp) {
+    u16* const dst = F->dst;
+    const u8* const page = T->page;
+    const u16* const pal = T->pal;
+    const attr_t ux = T->ux, vx = T->vx, rx = T->rx, gx = T->gx, bx = T->bx;
+    const u32 top = T->top;
+    FrontFar far;
+    front_jumps(&far, T);
+    do {
+        FRONT_RUN
+        const u16* const de = d + n;
+        u32 drew = 0;
+        for (;;) {
+            u32 t = FRONT_TEXEL(ui, vi), p = FRONT_COLOUR(pal, t);
+            if (!p) {
+                const u32 k = front_jump(&far, t);
+                d += k;
+                if (d >= de) break;
+                ui += k * ux;
+                vi += k * vx;
+                continue;
+            }
+            const u32 from = (u32)(d - dst);
+            FRONT_RUN_LIGHT(from)
+            do {
+                const u32 q = front_lit(p, ri, gi, bi, clamp);
+                *d = (u16)(half ? front_blend(*d, q, 0) : clamp ? q | FRONT_LIT_TOP(p) : q | top);
+                if (!half) drew |= front_pixel_bit(d);
+                FRONT_NEXT
+                if (++d >= de) break;
+                p = FRONT_COLOUR(pal, FRONT_TEXEL(ui, vi));
+            } while (p);
+            if (d >= de) break;
+        }
+        if (drew) front_drew(F, at, drew);
+    } while (r < end);
+}
+/* by what it is (half and half after the opaque ones, in the same order), and
+ * whether red and green are the same */
+enum { LIT_SOLID, LIT_HOLES, LIT_CLAMP, LIT_CLAMP_HOLES, LIT_HALF };
+#define FRONT_LIT_FN(name, body, ...)                                          \
+    static void name##_3(const Front* F, const FrontTri* T, const u32* r, const u32* end) { body(F, T, r, end, 0, ##__VA_ARGS__); } \
+    static void name##_2(const Front* F, const FrontTri* T, const u32* r, const u32* end) { body(F, T, r, end, 1, ##__VA_ARGS__); }
+FRONT_LIT_FN(front_rgb, front_rgb_solid, 0)
+FRONT_LIT_FN(front_rgb_holes, front_rgb_body, 0, 0)
+FRONT_LIT_FN(front_rgb_clamp, front_rgb_solid, 1)
+FRONT_LIT_FN(front_rgb_clamp_holes, front_rgb_body, 0, 1)
+FRONT_LIT_FN(front_rgb_half, front_rgb_pairs, 0)
+FRONT_LIT_FN(front_rgb_half_holes, front_rgb_body, 1, 0)
+FRONT_LIT_FN(front_rgb_half_clamp, front_rgb_pairs, 1)
+FRONT_LIT_FN(front_rgb_half_clamp_holes, front_rgb_body, 1, 1)
+#undef FRONT_LIT_FN
+#define FRONT_LIT_FN(name) {name##_3, name##_2}
+static const FrontFn front_lit_fns[][2] = {
+    FRONT_LIT_FN(front_rgb),      FRONT_LIT_FN(front_rgb_holes),      FRONT_LIT_FN(front_rgb_clamp),      FRONT_LIT_FN(front_rgb_clamp_holes),
+    FRONT_LIT_FN(front_rgb_half), FRONT_LIT_FN(front_rgb_half_holes), FRONT_LIT_FN(front_rgb_half_clamp), FRONT_LIT_FN(front_rgb_half_clamp_holes),
+};
+#undef FRONT_LIT_FN
 
 /* no texture: the light's colour, over what is there; half of it or all of it
  * added */
@@ -635,13 +913,15 @@ static __attribute__((noinline)) void front_pal_make(FrontPal* p, const u32* fro
     int zero = 0, stp = 0, plain = 0, black = 0;
     p->clut = clut;
     p->light = light | 1u << 24;
-    for (int i = 0; i < 8; i++) p->was[i] = from[i];
-    const u16* const c = (const u16*)p->was;
-    if (light == 0x808080) {
+    for (int i = 0; i < 7; i++) p->was[i] = from[i];
+    p->was7 = from[7];
+    const u16* const c = (const u16*)from;
+    if ((light & 0xFFFFFF) == 0x808080) {
+        const int turn = light == FRONT_LIT_LIGHT;
         int mr = 0, mg = 0, mb = 0;
         for (int i = 0; i < 16; i++) {
             const int t = c[i];
-            p->pixel[i] = (u16)t;
+            p->pixel[i] = (u16)(turn ? t << 1 | t >> 15 : t);
             if (!t) zero = 1;
             else if (t & 0x8000) stp = 1;
             else plain = 1;
@@ -667,14 +947,15 @@ static __attribute__((noinline)) void front_pal_make(FrontPal* p, const u32* fro
             p->pixel[i] = (u16)q;
         }
     }
+    p->far1 = p->far2 = p->far3 = p->pixel[0];
     p->zero = (u8)zero;
     p->stp = (u8)(stp ? 1 + plain : 0);
     p->black = (u8)black;
 }
 static __attribute__((noinline)) const FrontPal* front_pal_look(Front* F, FrontPal* p, u32 clut, u32 light) {
     const u32* const from = (const u32*)(vram + (clut >> 6 & 0x1FF) * VRAM_W + (clut & 0x3F) * 16);
-    int same = p->clut == clut && p->light == (light | 1u << 24);
-    for (int i = 0; same && i < 8; i++) same = p->was[i] == from[i];
+    int same = p->clut == clut && p->light == (light | 1u << 24) && p->was7 == from[7];
+    for (int i = 0; same && i < 7; i++) same = p->was[i] == from[i];
     if (!same) front_pal_make(p, from, clut, light);
     p->list = F->number;
     return p;
@@ -686,11 +967,12 @@ static inline __attribute__((always_inline)) const FrontPal* front_pal(Front* F,
     return front_pal_look(F, p, clut, light);
 }
 
-/* Which loop draws it. brightest: the most of each colour of the light, for
- * light from the corners. */
-static void front_choose(Front* F, FrontTri* T, int gouraud, u32 brightest) {
+/* Which loop draws it. For light from the corners: brightest: the most of each
+ * colour, two: its red and green are the same. */
+static void front_choose(Front* F, FrontTri* T, int gouraud, u32 brightest, int two) {
     const int abr = T->tpage >> 5 & 3;
     T->fn = front_slow;
+    T->two = 0;
     T->solid = !(T->textured | T->semi);
     if (!T->textured) {
         if (!T->semi) T->fn = front_plain;
@@ -702,27 +984,31 @@ static void front_choose(Front* F, FrontTri* T, int gouraud, u32 brightest) {
     const int win = (T->state & 0xFFFFF) != 0;
     T->pal = p->pixel;
     if (T->semi && !p->stp) T->semi = 0;
-    if (p->black && (p->zero || win)) return; /* (front_flat_window looks for holes in any case) */
+    if (p->zero && !front_far[T->tpage & 31]) __atomic_store_n(&front_far[T->tpage & 31], FAR_ASKED, __ATOMIC_RELAXED);
+    if (p->black && p->zero) return;
     if (gouraud) {
         /* (t * light) >> 7 is at most 31 below 4096 */
         const int clamp = p->r * (brightest & 0xFF) > 4095 || p->g * (brightest >> 8 & 0xFF) > 4095 ||
                           p->b * (brightest >> 16) > 4095;
         if (win || (T->semi && (abr || p->stp == 2))) return;
         T->top = p->stp ? 0x8000 : 0;
-        T->fn = clamp || p->stp == 2 || (T->semi && p->zero) ? front_rgb_clamp
-                : T->semi                                    ? front_rgb_blend0
-                : p->zero                                    ? front_rgb_holes
-                                                             : front_rgb;
-        T->solid = T->fn == front_rgb;
+        const int what = (T->semi ? LIT_HALF : LIT_SOLID) + (clamp || p->stp == 2 ? LIT_CLAMP : 0) + p->zero;
+        T->fn = front_lit_fns[what][two];
+        T->two = (u8)two;
+        T->solid = !(T->semi | p->zero);
     } else if (T->semi) {
         if (win || abr > 2 || p->stp == 2) return;
-        T->fn = abr == 0 ? front_flat_blend0 : abr == 1 ? front_flat_blend1 : front_flat_blend2;
+        T->fn = abr == 1 ? front_flat_blend1 : abr ? front_flat_blend2 : p->zero ? front_flat_blend0 : front_flat_half;
     } else {
-        T->fn = win ? front_flat_window : p->zero ? front_flat_holes : front_flat;
-        T->solid = T->fn == front_flat;
+        T->fn = win ? (p->zero ? front_flat_window_holes : front_flat_window) : p->zero ? front_flat_holes : front_flat;
+        T->solid = !p->zero;
     }
 }
 
+static inline __attribute__((always_inline)) u32* front_walk(const Front* F, const FrontTri* T, const FrontEdges* e, const int clip) {
+    if (T->solid) return front_walk_solid(F, e, F->top, clip);
+    return T->semi ? front_walk_blend(F, e, F->top, clip) : front_walk_holes(F, e, F->top, clip);
+}
 /* the runs up to rp: drawn now, or kept with what draws them */
 static inline __attribute__((always_inline)) void front_put(Front* F, FrontTri* T, const u32* rp) {
     if (!T->semi) {
@@ -738,71 +1024,93 @@ static inline int front_room(const Front* F, int rows, int columns) {
     return F->top < F->safe || F->end - F->top > rows * (columns / 2 + 2) + (int)(sizeof(FrontTri) / 4);
 }
 
+/* a corner: where it is from the area's corner, and its word in the packet,
+ * which has its light before it and its place in the texture after it */
+typedef struct {
+    int x, y;
+    const u8* w;
+} FrontCorner;
+#define CORNER_LIGHT (-4)
+#define CORNER_TEXTURE 4
+
 /* One triangle of a polygon: corners a, b, c, in the packet's order (which
  * matters where the planes start). 0: no room. */
-static inline __attribute__((always_inline)) int front_tri(Front* F, FrontTri* T, const u32* w, const int step,
-                                                           const int gouraud, const int clip, const int* X,
-                                                           const int* Y, const int a, const int b, const int c) {
+static inline __attribute__((always_inline)) int front_tri(Front* F, FrontTri* T, const int gouraud, const int clip,
+                                                           const FrontCorner a, const FrontCorner b, const FrontCorner c) {
+    /* the planes start at the leftmost corner (raster_tri's choice) */
+    const FrontCorner* const o = b.x <= a.x ? (c.x <= b.x ? &c : &b) : (c.x < a.x ? &c : &a);
+    const attr_t xc = (attr_t)o->x, yc = (attr_t)o->y;
+    const u8* const wc = o->w;
     /* top to bottom */
-    int t = a, m = b, u = c, q;
-    if (Y[u] < Y[m]) { q = m; m = u; u = q; }
-    if (Y[m] < Y[t]) { q = t; t = m; m = q; }
-    if (Y[u] < Y[m]) { q = m; m = u; u = q; }
-    const int xt = X[t], yt = Y[t], ym = Y[m], yu = Y[u];
-    const int xtm = X[m] - xt, xmu = X[u] - X[m], ytm = ym - yt, ymu = yu - ym;
+    int xt = a.x, yt = a.y, xm = b.x, ym = b.y, xu = c.x, yu = c.y;
+    const u8 *wt = a.w, *wm = b.w, *wu = c.w;
+#define FRONT_SWAP(p, q)                                                       \
+    {                                                                          \
+        const int x_ = x##p, y_ = y##p;                                        \
+        const u8* const w_ = w##p;                                             \
+        x##p = x##q, y##p = y##q, w##p = w##q;                                 \
+        x##q = x_, y##q = y_, w##q = w_;                                       \
+    }
+    if (yu < ym) FRONT_SWAP(u, m)
+    if (ym < yt) FRONT_SWAP(m, t)
+    if (yu < ym) FRONT_SWAP(u, m)
+#undef FRONT_SWAP
+    const int xtm = xm - xt, xmu = xu - xm, ytm = ym - yt, ymu = yu - ym;
     const int det = xtm * ymu - xmu * ytm;
     if (det == 0) return 1;
     FrontEdges e;
-    e.y0 = yt > F->y0 ? yt : F->y0;
-    e.y1 = yu < F->y1 ? yu : F->y1;
-    if (e.y0 >= e.y1) return 1;
-    e.s = det > 0;
+    const int y0 = yt > F->y0 ? yt : F->y0, y1 = yu < F->y1 ? yu : F->y1;
+    if (y0 >= y1) return 1;
+    e.y0 = y0;
+    e.y1 = y1;
     {
         /* A row's columns go from the left edge's x, rounded up, to the right
          * one's: the console's 32.32 edges start just under the next column,
          * and so do these (all edges up to 1023 x 511 give the same rows). */
-        const int dl = (xtm + xmu) * (1 << 19) / (ytm + ymu);
-        e.x[e.s ^ 1] = FRONT_X(xt) + (e.y0 - yt) * dl;
-        e.dx[e.s ^ 1] = dl;
+        const int dl = (xtm + xmu) * (1 << 19) / (ytm + ymu), l = FRONT_X(xt) + (y0 - yt) * dl;
         const int dw = ymu ? xmu * (1 << 19) / ymu : 0;
-        if (e.y0 < ym) {
-            const int du = xtm * (1 << 19) / ytm;
-            e.x[e.s] = FRONT_X(xt) + (e.y0 - yt) * du;
-            e.dx[e.s] = du;
-            e.turn_x = FRONT_X(X[m]);
+        int s = FRONT_X(xm), ds = dw;
+        e.ty = y1;
+        if (y0 < ym) {
+            e.turn_x = s;
             e.turn_dx = dw;
             e.ty = ym;
+            ds = xtm * (1 << 19) / ytm;
+            s = FRONT_X(xt) + (y0 - yt) * ds;
         } else {
-            e.x[e.s] = FRONT_X(X[m]) + (e.y0 - ym) * dw;
-            e.dx[e.s] = dw;
-            e.ty = e.y1;
+            s += (y0 - ym) * dw;
+        }
+        if (det > 0) {
+            e.x[0] = l, e.dx[0] = dl;
+            e.x[1] = s, e.dx[1] = ds;
+            e.s = 1;
+        } else {
+            e.x[0] = s, e.dx[0] = ds;
+            e.x[1] = l, e.dx[1] = dl;
+            e.s = 0;
         }
     }
-    if (!front_room(F, e.y1 - e.y0, F->w)) return 0;
-    const u32* const rp = front_walk(F, &e, F->top, T->solid ? ~0u : 0, clip);
+    if (!front_room(F, y1 - y0, F->w)) return 0;
+    const u32* const rp = front_walk(F, T, &e, clip);
     if (rp == F->top) return 1;
 
-    /* the planes: raster_tri's gradients, from the leftmost corner */
-    const int core = X[b] <= X[a] ? (X[c] <= X[b] ? c : b) : (X[c] < X[a] ? c : a);
-    const attr_t xc = (attr_t)X[core], yc = (attr_t)Y[core];
-    const u32 *const wt = w + t * step, *const wm = w + m * step, *const wu = w + u * step, *const wc = w + core * step;
-#define FRONT_PLANE(p, at, shift)                                              \
+    /* the planes: raster_tri's gradients */
+#define FRONT_PLANE(p, at)                                                     \
     {                                                                          \
-        const int f0 = wt[at] >> (shift) & 0xFF, f1 = wm[at] >> (shift) & 0xFF, f2 = wu[at] >> (shift) & 0xFF; \
-        const int d0 = f1 - f0, d1 = f2 - f1;                                  \
+        const int f1 = wm[at], d0 = f1 - wt[at], d1 = wu[at] - f1;             \
         const attr_t dx = TRI_GRAD(d0 * ymu - d1 * ytm, det), dy = TRI_GRAD(xtm * d1 - xmu * d0, det); \
-        T->p = ((((wc[at] >> (shift) & 0xFF) << 12) + 2048) << 12) - xc * dx - yc * dy; \
+        T->p = ((attr_t)wc[at] << 24) + (2048 << 12) - xc * dx - yc * dy;      \
         T->p##x = dx;                                                          \
         T->p##y = dy - (dx << 10);                                             \
     }
     if (T->textured) {
-        FRONT_PLANE(u, 2, 0)
-        FRONT_PLANE(v, 2, 8)
+        FRONT_PLANE(u, CORNER_TEXTURE)
+        FRONT_PLANE(v, CORNER_TEXTURE + 1)
     }
     if (gouraud) {
-        FRONT_PLANE(r, 0, 0)
-        FRONT_PLANE(g, 0, 8)
-        FRONT_PLANE(b, 0, 16)
+        FRONT_PLANE(r, CORNER_LIGHT)
+        if (!T->two) FRONT_PLANE(g, CORNER_LIGHT + 1)
+        FRONT_PLANE(b, CORNER_LIGHT + 2)
     }
 #undef FRONT_PLANE
     front_put(F, T, rp);
@@ -825,23 +1133,33 @@ static inline int front_max(int a, int b) { return a > b ? a : b; }
 static inline __attribute__((always_inline)) int front_poly_body(Front* F, const u32* w, u32 state, const int textured,
                                                                  const int gouraud) {
     const u32 code = w[0] >> 24;
-    const int n = 3 + (code >> 3 & 1), step = 1 + textured + gouraud;
-    int X[4], Y[4];
-    int x0 = 4096, y0 = 4096, x1 = -4096, y1 = -4096;
-    const u32* corner = w + 1;
+    const int four = code >> 3 & 1, step = 1 + textured + gouraud;
     const int ox = F->ox, oy = F->oy;
-    int i = 0;
-    do {
-        const u32 xy = *corner;
-        corner += step;
-        const int x = ((int)(xy << 21) >> 21) + ox, y = ((int)(xy << 5) >> 21) + oy;
-        X[i] = x;
-        Y[i] = y;
-        if (x < x0) x0 = x;
-        if (x > x1) x1 = x;
-        if (y < y0) y0 = y;
-        if (y > y1) y1 = y;
-    } while (++i < n);
+    int i;
+#define FRONT_CORNER(name, k)                                                  \
+    FrontCorner name;                                                          \
+    {                                                                          \
+        const u32 xy = w[1 + (k) * step];                                      \
+        name.x = ((int)(xy << 21) >> 21) + ox;                                 \
+        name.y = ((int)(xy << 5) >> 21) + oy;                                  \
+        name.w = (const u8*)(w + 1 + (k) * step);                              \
+    }
+    FRONT_CORNER(a, 0)
+    FRONT_CORNER(b, 1)
+    FRONT_CORNER(c, 2)
+    FRONT_CORNER(d, 3 * four) /* (or the first once more) */
+#undef FRONT_CORNER
+#define FRONT_BOX(name, v)                                                     \
+    int name##0 = a.v, name##1 = a.v;                                          \
+    if (b.v < name##0) name##0 = b.v;                                          \
+    else name##1 = b.v;                                                        \
+    if (c.v < name##0) name##0 = c.v;                                          \
+    else if (c.v > name##1) name##1 = c.v;                                     \
+    if (d.v < name##0) name##0 = d.v;                                          \
+    else if (d.v > name##1) name##1 = d.v;
+    FRONT_BOX(x, x)
+    FRONT_BOX(y, y)
+#undef FRONT_BOX
     const int l = front_max(x0, 0), r = front_min(x1, F->w), top = front_max(y0, F->y0), end = front_min(y1, F->y1);
     if (l >= r || top >= end || !front_open(F, l, r, top, end)) return 1;
 
@@ -854,10 +1172,14 @@ static inline __attribute__((always_inline)) int front_poly_body(Front* F, const
     T.tpage = (u16)(textured ? w[2 + step] >> 16 : state >> 20);
     T.page = front_page[T.tpage & 31];
     u32 brightest = 0;
+    int two = 0;
     if (lit) {
-        const u32 any = w[0] | w[step] | w[2 * step] | (n == 4 ? w[3 * step] : 0);
+#define FRONT_TWO(k) (w[k] ^ w[k] >> 8)
+        two = !((FRONT_TWO(0) | FRONT_TWO(step) | FRONT_TWO(2 * step) | FRONT_TWO(3 * four * step)) & 0xFF);
+#undef FRONT_TWO
+        const u32 any = w[0] | w[step] | w[2 * step] | w[3 * four * step];
         if (any & 0x808080) { /* (31 * 127 >> 7 is less than 31) */
-            for (i = 0; i < n * step; i += step) {
+            for (i = 0; i < (3 + four) * step; i += step) {
                 const u32 c = w[i];
                 if ((c & 0xFF) > (brightest & 0xFF)) brightest = (brightest & 0xFFFF00) | (c & 0xFF);
                 if ((c & 0xFF00) > (brightest & 0xFF00)) brightest = (brightest & 0xFF00FF) | (c & 0xFF00);
@@ -865,22 +1187,18 @@ static inline __attribute__((always_inline)) int front_poly_body(Front* F, const
             }
         }
     }
-    T.light = lit | raw ? 0x808080 : w[0] & 0xFFFFFF; /* (the palette's) */
-    front_choose(F, &T, lit, brightest);
+    T.light = lit ? FRONT_LIT_LIGHT : raw ? 0x808080 : w[0] & 0xFFFFFF; /* (the palette's) */
+    front_choose(F, &T, lit, brightest, two);
     if (!lit && (T.fn == front_slow || !textured)) front_same_light(&T);
     /* (the console refuses a triangle wider than 1023 or higher than 511) */
     const int huge = x1 - x0 > 1023 || y1 - y0 > 511, clip = x0 < 0 || x1 > F->w;
-    i = n - 3;
-    do {
-        if (huge) {
-            const int *x = X + i, *y = Y + i;
-            if (front_max(x[0], front_max(x[1], x[2])) - front_min(x[0], front_min(x[1], x[2])) > 1023 ||
-                front_max(y[0], front_max(y[1], y[2])) - front_min(y[0], front_min(y[1], y[2])) > 511)
-                continue;
-        }
-        if (!front_tri(F, &T, w, step, lit, clip, X, Y, i, i + 1, i + 2)) return 0;
-    } while (--i >= 0);
-    return 1;
+    for (i = four;; i = 0) { /* (the second one first) */
+        const FrontCorner p = i ? b : a, q = i ? c : b, t = i ? d : c;
+        if (!huge || (front_max(p.x, front_max(q.x, t.x)) - front_min(p.x, front_min(q.x, t.x)) <= 1023 &&
+                      front_max(p.y, front_max(q.y, t.y)) - front_min(p.y, front_min(q.y, t.y)) <= 511))
+            if (!front_tri(F, &T, lit, clip, p, q, t)) return 0;
+        if (!i) return 1;
+    }
 }
 static __attribute__((noinline)) int front_poly_flat(Front* F, const u32* w, u32 state) { return front_poly_body(F, w, state, 1, 0); }
 static __attribute__((noinline)) int front_poly_lit(Front* F, const u32* w, u32 state) { return front_poly_body(F, w, state, 1, 1); }
@@ -919,7 +1237,7 @@ static int front_rect(Front* F, const u32* w, u32 state) {
     T.tpage = (u16)(state >> 20);
     T.page = front_page[T.tpage & 31];
     T.light = (code & 1) && textured ? 0x808080 : w[0] & 0xFFFFFF;
-    front_choose(F, &T, 0, 0);
+    front_choose(F, &T, 0, 0, 0);
     front_same_light(&T);
     if (textured) {
         T.u = ((w[2] & 0xFF) - (u32)x) << 24;
@@ -930,7 +1248,7 @@ static int front_rect(Front* F, const u32* w, u32 state) {
         T.vy = 1u << 24;
     }
     if (!front_room(F, e.y1 - e.y0, r - l)) return 0;
-    const u32* const rp = front_walk(F, &e, F->top, T.solid ? ~0u : 0, 0);
+    const u32* const rp = front_walk(F, &T, &e, 0);
     if (rp > F->top) front_put(F, &T, rp);
     return 1;
 }
@@ -1005,8 +1323,16 @@ static void front_fill(const Front* F, u16 colour) {
                 }
                 continue;
             }
-            for (; open; open >>= 1, d++)
-                if (open & 1) *d = colour;
+            while (open) { /* run by run, as front_bits */
+                const u32 lo = open & -open, up = open + lo, hi = up & ~open;
+                const int from = front_bit(lo);
+                int n = (hi ? front_bit(hi & -hi) : 32) - from;
+                u16* q = d + from;
+                open &= up;
+                if ((uintptr_t)q & 2) *q++ = colour, n--;
+                for (; n >= 2; n -= 2, q += 2) *(u32*)q = two;
+                if (n) *q = colour;
+            }
         }
     }
 }
