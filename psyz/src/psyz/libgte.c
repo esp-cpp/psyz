@@ -8,6 +8,10 @@
 // Most of the implementation needs 64-bit vars for accuracy, which can be slow
 // on 32-bit hardware where the type `long long` is software emulated.
 //
+// The transforms (RTPS, RTPT, MVMVA and what is made of it) do without them for
+// all points within a range that games hardly ever leave, with the same result
+// in every register: rtps_near, mvmva_near.
+//
 // There are yet no target-specific code paths here. Most consoles such as PS2,
 // Dreamcast or GBA could use different code paths to use hardware accelerated
 // math, while ensuring a decent level of accuracy.
@@ -588,11 +592,125 @@ static void RTPS_vertex(SVECTOR* v, int sf, int lm, int depth_cue) {
     }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define GTE_INLINE static inline __attribute__((always_inline))
+#define GTE_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define GTE_INLINE static inline
+#define GTE_LIKELY(x) (x)
+#endif
+
+// -4000h to 3FFFh, all three: a row of a matrix times that is less than
+// 3 * 8000h * 4000h, and fits in 32 bits
+#define GTE_NEAR(x, y, z)                                                      \
+    (((unsigned)((x) + 0x4000) | (unsigned)((y) + 0x4000) |                    \
+      (unsigned)((z) + 0x4000)) <= 0x7FFF)
+
+// (a row of a matrix times a vector) SAR 12, plus the translation: what MAC is
+// with sf=1, as the translation's part, shifted left by 12, has nothing below
+#define GTE_ROW(mtx, i, x, y, z)                                               \
+    (((mtx)->m[i][0] * (x) + (mtx)->m[i][1] * (y) + (mtx)->m[i][2] * (z)) >> 12)
+
+typedef struct {
+    int x, y, z;   // MAC1..3, and IR1..3
+    int sx, sy;    // on the screen
+    int div;       // H / SZ3, 16.16
+} NearVertex;
+
+// RTPS_vertex with sf=1 and lm=0, for a point where nothing saturates and that
+// is farther away than the projection plane: then the quotient is at most
+// 10000h, and its product with IR1 or IR2 fits in 32 bits. Returns 0 for any
+// other point. Changes no register.
+GTE_INLINE int rtps_near(const SVECTOR* v, NearVertex* o) {
+    const int vx = v->vx, vy = v->vy, vz = v->vz;
+    if (!GTE_LIKELY(GTE_NEAR(vx, vy, vz)))
+        return 0;
+    // (unsigned: the sum may wrap, but not into the ranges tested below)
+    const int z = (int)((unsigned)M.t[2] + (unsigned)GTE_ROW(&M, 2, vx, vy, vz));
+    const unsigned h = H;
+    if (!GTE_LIKELY(z > (int)h && z <= 0x7FFF))
+        return 0;
+    const int x = (int)((unsigned)M.t[0] + (unsigned)GTE_ROW(&M, 0, vx, vy, vz));
+    const int y = (int)((unsigned)M.t[1] + (unsigned)GTE_ROW(&M, 1, vx, vy, vz));
+    if (!GTE_LIKELY(((unsigned)(x + 0x8000) | (unsigned)(y + 0x8000)) <= 0xFFFF))
+        return 0;
+
+    // gte_divide, with the leading zeros counted in steps (0 < z < 8000h) and
+    // the upper half of a product instead of a 64-bit one: n is less than
+    // 10000h, and the product's last bit rounds
+    unsigned d = (unsigned)z, n = h << 16;
+    if (d < 0x100)
+        d <<= 8, n <<= 8;
+    if (d < 0x1000)
+        d <<= 4, n <<= 4;
+    if (d < 0x4000)
+        d <<= 2, n <<= 2;
+    if (d < 0x8000)
+        d <<= 1, n <<= 1;
+    const unsigned u = unr_table[(d - 0x7FC0) >> 7] + 0x101;
+    d = (0x2000080u - d * u) >> 8;
+    d = (0x0000080u + d * u) >> 8;
+    const int div =
+        (int)(((unsigned)(((unsigned long long)n * (d << 1)) >> 32) + 1) >> 1);
+
+    // (the offset is whole pixels: it needs no part in the product)
+    const int sx = (int)((unsigned)OFX + (unsigned)((div * x) >> 16));
+    const int sy = (int)((unsigned)OFY + (unsigned)((div * y) >> 16));
+    if (!GTE_LIKELY(((unsigned)(sx + 0x400) | (unsigned)(sy + 0x400)) <= 0x7FF))
+        return 0;
+    o->x = x;
+    o->y = y;
+    o->z = z;
+    o->sx = sx;
+    o->sy = sy;
+    o->div = div;
+    return 1;
+}
+
+// what the last vertex of RTPS and RTPT leaves behind, with depth cueing
+GTE_INLINE void rtps_near_last(const NearVertex* o) {
+    MAC1 = o->x;
+    MAC2 = o->y;
+    MAC3 = o->z;
+    IR1 = (short)o->x;
+    IR2 = (short)o->y;
+    IR3 = (short)o->z;
+    SZ3 = (unsigned short)o->z;
+    SX2 = SXP = (short)o->sx;
+    SY2 = SYP = (short)o->sy;
+    const long long m0 = (long long)o->div * DQA + (long long)DQB;
+    MAC0 = mac0_check(m0);
+    int ir0 = (int)(m0 >> 12);
+    if (ir0 < 0 || ir0 > 0x1000)
+        FLAG |= FLAG_IR0_SAT;
+    if (ir0 < 0)
+        ir0 = 0;
+    if (ir0 > 0x1000)
+        ir0 = 0x1000;
+    IR0 = (short)ir0;
+}
+
+// sf=1, lm=0: how games transform their points
+#define RTPS_IS_USUAL(cmd25) (((cmd25) & (1u << 19 | 1u << 10)) == 1u << 19)
+
 // Perspective Transformation (single). cmd25 is the full 25-bit cop2 imm.
 static void RTPS(unsigned int cmd25) {
     int sf = (cmd25 >> 19) & 1;
     int lm = (cmd25 >> 10) & 1;
+    NearVertex a;
     FLAG = 0;
+    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_near(&V0, &a))) {
+        SZ0 = SZ1;
+        SZ1 = SZ2;
+        SZ2 = SZ3;
+        SX0 = SX1;
+        SY0 = SY1;
+        SX1 = SX2;
+        SY1 = SY2;
+        rtps_near_last(&a);
+        FLAG_update_error();
+        return;
+    }
     RTPS_vertex(&V0, sf, lm, 1);
     FLAG_update_error();
 }
@@ -601,7 +719,21 @@ static void RTPS(unsigned int cmd25) {
 static void RTPT(unsigned int cmd25) {
     int sf = (cmd25 >> 19) & 1;
     int lm = (cmd25 >> 10) & 1;
+    NearVertex a, b, c;
     FLAG = 0;
+    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_near(&V0, &a) &&
+                   rtps_near(&V1, &b) && rtps_near(&V2, &c))) {
+        SZ0 = SZ3;
+        SZ1 = (unsigned short)a.z;
+        SZ2 = (unsigned short)b.z;
+        SX0 = (short)a.sx;
+        SY0 = (short)a.sy;
+        SX1 = (short)b.sx;
+        SY1 = (short)b.sy;
+        rtps_near_last(&c);
+        FLAG_update_error();
+        return;
+    }
     RTPS_vertex(&V0, sf, lm, 0);
     RTPS_vertex(&V1, sf, lm, 0);
     RTPS_vertex(&V2, sf, lm, 1);
@@ -610,11 +742,57 @@ static void RTPT(unsigned int cmd25) {
 
 static void color_fifo_push(void);
 
+// matrix_vec_mul with sf=1 where 32 bits are enough; returns 0 (and has changed
+// nothing) where they may not be, for the matrix made of other registers and
+// for the far color, whose sum is not the usual one
+GTE_INLINE int mvmva_near(int lm, int mx, int vx, int cv) {
+    if (mx == 3 || cv == 2)
+        return 0;
+    const MATRIX* m = mx == 0 ? &M : mx == 1 ? &L1 : &L2;
+    int x, y, z;
+    if (vx == 3) {
+        x = IR1;
+        y = IR2;
+        z = IR3;
+    } else {
+        const SVECTOR* v = vx == 0 ? &V0 : vx == 1 ? &V1 : &V2;
+        x = v->vx;
+        y = v->vy;
+        z = v->vz;
+    }
+    if (!GTE_LIKELY(GTE_NEAR(x, y, z)))
+        return 0;
+    int m1 = GTE_ROW(m, 0, x, y, z);
+    int m2 = GTE_ROW(m, 1, x, y, z);
+    int m3 = GTE_ROW(m, 2, x, y, z);
+    if (cv != 3) {
+        // (rows are less than 80000h: with a translation this far from the
+        // ends of 32 bits, the 44-bit sum cannot overflow either)
+        const MATRIX* t = cv == 0 ? &M : &L1;
+        const int t1 = t->t[0], t2 = t->t[1], t3 = t->t[2];
+        if (!GTE_LIKELY((((unsigned)t1 + 0x40000000u) | ((unsigned)t2 + 0x40000000u) |
+                         ((unsigned)t3 + 0x40000000u)) <= 0x7FFFFFFFu))
+            return 0;
+        m1 += t1;
+        m2 += t2;
+        m3 += t3;
+    }
+    MAC1 = m1;
+    MAC2 = m2;
+    MAC3 = m3;
+    IR1 = ir_saturate(m1, lm, FLAG_IR1_SAT);
+    IR2 = ir_saturate(m2, lm, FLAG_IR2_SAT);
+    IR3 = ir_saturate(m3, lm, FLAG_IR3_SAT);
+    return 1;
+}
+
 // Matrix-vector multiply core used by MVMVA, NCS/NCT/NCDS/NCDT/NCCS/NCCT, etc.
 // Selects matrix (mx), vector (vx), and translation (cv) per psx-spx encoding.
 // Updates MAC1..3, IR1..3, and FLAG.
 static inline void matrix_vec_mul(int sf, int lm, int mx, int vx, int cv) {
     int shift = sf ? 12 : 0;
+    if (GTE_LIKELY(sf && mvmva_near(lm, mx, vx, cv)))
+        return;
 
     short M_sel[3][3];
     switch (mx) {

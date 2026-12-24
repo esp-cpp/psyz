@@ -438,8 +438,9 @@ static u16 clut_cache_storage_c[2][8][256];
 #define clut_cache clut_cache_storage_c[soft_core()]
 void Draw_ClutCacheInit(void) {}
 #endif
-static u16 clut_cache_key_c[2][8] = {{0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF},
-                                     {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}};
+/* a palette's place, and over it how many colours were taken (0: nothing is
+ * here): 16 of them are not the 256 that another texture finds there */
+static u32 clut_cache_key_c[2][8];
 #define clut_cache_key clut_cache_key_c[soft_core()]
 static u8 clut_cache_next_c[2];
 #define clut_cache_next clut_cache_next_c[soft_core()]
@@ -449,7 +450,7 @@ static void clut_cache_flush(void) {
     GEN_BUMP(tex_gen);
     for (int c = 0; c < 2; c++) {
         for (int i = 0; i < 8; i++) {
-            clut_cache_key_c[c][i] = 0xFFFF;
+            clut_cache_key_c[c][i] = 0;
         }
     }
 }
@@ -466,14 +467,15 @@ static inline const u16* clut_cached(u16 id, const u16* src, int n) {
         clut_cache_flush();
     }
 #endif
+    const u32 key = id | (u32)n << 16;
     for (int i = 0; i < 8; i++) {
-        if (clut_cache_key[i] == id) {
+        if (clut_cache_key[i] == key) {
             return clut_cache[i];
         }
     }
     int slot = clut_cache_next++ & 7;
     memcpy(clut_cache[slot], src, n * sizeof(u16));
-    clut_cache_key[slot] = id;
+    clut_cache_key[slot] = key;
     return clut_cache[slot];
 }
 #else
@@ -494,7 +496,7 @@ void Draw_FreeCaches(void) {
         free(clut_cache_c[c]);
         clut_cache_c[c] = NULL;
         for (int i = 0; i < 8; i++) {
-            clut_cache_key_c[c][i] = 0xFFFF;
+            clut_cache_key_c[c][i] = 0;
         }
     }
 #endif
@@ -881,6 +883,83 @@ static inline void put_flat(u16* dst, int r8, int g8, int b8, int semi,
     }
 }
 
+// ---- two pixels in a word --------------------------------------------------
+
+/* Both blended, b the background's word, f the front's: blend5551 for all six
+ * colours at once; the top bits come out as anything. Red and blue have a free
+ * bit over them once green is out of the way, and green has one by itself: a sum
+ * over 31 shows there and fills its colour, a difference below 0 takes it from
+ * there and clears its colour. */
+#define RB2 0x7C1F7C1Fu
+#define RB2_OVER 0x80208020u
+#define G2 0x03E003E0u
+#define G2_OVER 0x04000400u
+static inline __attribute__((always_inline)) u32 blend2(u32 b, u32 f, const int abr) {
+    if (abr == 0) return (b & f) + (((b ^ f) & 0x7BDE7BDE) >> 1); /* what both have, and half of what one has */
+    if (abr == 3) f = f >> 2 & 0x1CE71CE7;
+    if (abr == 2) {
+        const u32 rb = ((b & RB2) | RB2_OVER) - (f & RB2), g = ((b & G2) | G2_OVER) - (f & G2);
+        const u32 ro = rb & RB2_OVER, go = g & G2_OVER;
+        return (rb & (ro - (ro >> 5))) | (g & (go - (go >> 5)));
+    }
+    const u32 rb = (b & RB2) + (f & RB2), g = (b & G2) + (f & G2), ro = rb & RB2_OVER, go = g & G2_OVER;
+    return ((rb | (ro - (ro >> 5))) & RB2) | ((g | (go - (go >> 5))) & G2);
+}
+/* Two texels in the light r, g, b: mod5 for all six at once, as each colour's
+ * product has 13 bits. clamp: some light is over 0x80. */
+static inline __attribute__((always_inline)) u32 mod2(u32 t, u32 r, u32 g, u32 b, const int clamp) {
+    r = (t & 0x001F001F) * r >> 7 & 0x003F003F;
+    g = (t >> 5 & 0x001F001F) * g >> 7 & 0x003F003F;
+    b = (t >> 10 & 0x001F001F) * b >> 7 & 0x003F003F;
+    if (clamp) { /* 32 and more: 31 */
+        const u32 ro = r & 0x00200020, go = g & 0x00200020, bo = b & 0x00200020;
+        r = (r | (ro - (ro >> 5))) & 0x001F001F;
+        g = (g | (go - (go >> 5))) & 0x001F001F;
+        b = (b | (bo - (bo >> 5))) & 0x001F001F;
+    }
+    return r | g << 5 | b << 10;
+}
+
+/* n pixels of a sprite from a 15-bit page, one texel after the other. MGS's
+ * water copies the picture's rows onto themselves in this way, and what is
+ * read may have been drawn a pixel before: two at a time are only read
+ * together where the second is not what the first writes. */
+static inline __attribute__((always_inline)) void sprite_direct_body(u16* d, const u16* s, int n, const SV* v,
+                                                                     const int semi, const int abr, const int lit,
+                                                                     const int clamp) {
+    const u32 mor = (u32)st.mask_or * 0x10001u, r = (u32)v->r, g = (u32)v->g, b = (u32)v->b;
+    if (n > 0 && ((uintptr_t)d & 2)) {
+        put_texel(d++, *s++, v->r, v->g, v->b, semi, abr);
+        n--;
+    }
+    if (d != s + 1) {
+        for (; n >= 2; n -= 2, d += 2, s += 2) {
+            const u32 t = ((uintptr_t)s & 2) ? s[0] | (u32)s[1] << 16 : *(const u32*)s;
+            if (!(t << 16) || !(t >> 16) || (semi && (t & 0x80008000) != 0x80008000 && (t & 0x80008000))) {
+                put_texel(d, (u16)t, v->r, v->g, v->b, semi, abr);
+                put_texel(d + 1, (u16)(t >> 16), v->r, v->g, v->b, semi, abr);
+                continue;
+            }
+            u32 c = lit ? mod2(t, r, g, b, clamp) | (t & 0x80008000) : t;
+            if (semi && (t & 0x80008000)) c = blend2(*(const u32*)d, c, abr) | 0x80008000;
+            *(u32*)d = c | mor;
+        }
+    }
+    for (; n > 0; n--) put_texel(d++, *s++, v->r, v->g, v->b, semi, abr);
+}
+static void sprite_direct(u16* d, const u16* s, int n, const SV* v, int semi, int abr) {
+    const int lit = !(v->r == 0x80 && v->g == 0x80 && v->b == 0x80), clamp = v->r > 0x80 || v->g > 0x80 || v->b > 0x80;
+    if (!semi) {
+        if (!lit) sprite_direct_body(d, s, n, v, 0, 0, 0, 0);
+        else if (!clamp) sprite_direct_body(d, s, n, v, 0, 0, 1, 0);
+        else sprite_direct_body(d, s, n, v, 0, 0, 1, 1);
+    } else if (abr == 0) {
+        sprite_direct_body(d, s, n, v, 1, 0, 1, 1);
+    } else {
+        sprite_direct_body(d, s, n, v, 1, abr, 1, 1);
+    }
+}
+
 // Axis-aligned textured sprite (SPRT/SPRT_8/SPRT_16). PSX-exact sampling:
 // u advances one texel per pixel, no interpolation.
 SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage, u16 clut,
@@ -951,6 +1030,19 @@ SOFT_RASTER_IRAM static void raster_sprite(const SV* v, int w, int h, u16 tpage,
                     nib++;
                 } while (nib < 4 && i <= i1);
             }
+#ifndef SOFT_TILED_TEX
+        } else if (t.bpp >= 2 && psyz_tex_rows && !st.mask_check) {
+            /* (as long as the texels are neighbours: to the page's end, or
+             * within the 8 texels a window's edge can come after) */
+            const int window = t.umask != 0xFF || t.uor;
+            while (i <= i1) {
+                const int u = ((v->u + i) & t.umask) | t.uor;
+                int n = window ? 8 - (u & 7) : 256 - u;
+                if (n > i1 - i + 1) n = i1 - i + 1;
+                sprite_direct(&row[x0 + i], &t.page[(tv << 10) + u], n, v, semi, t.abr);
+                i += n;
+            }
+#endif
         } else {
             for (; i <= i1; i++) {
                 put_texel(&row[x0 + i], tex_fetch(&t, v->u + i, tv), v->r,
@@ -974,6 +1066,21 @@ SoftFillFn psyz_fill_hook;
 #endif
 static inline int soft_fill_hw(int x, int y, int w, int h, u16 c) {
     return psyz_fill_hook && w * h >= SOFT_FILL_MIN_PX && psyz_fill_hook(vram, VRAM_W, VRAM_H, x, y, w, h, c);
+}
+
+/* a row of a blended tile, f its colour twice */
+static inline __attribute__((always_inline)) void tile_blend_row(u16* p, int n, u32 f, const int abr) {
+    const u32 mor = (u32)st.mask_or * 0x10001u;
+#define TILE2(b) (((abr == 0 ? blend2(b, f, 0) & 0x7FFF7FFF : blend2(b, f, abr))) | mor) /* (f has no top bits) */
+    if ((uintptr_t)p & 2) {
+        *p = (u16)TILE2(*p);
+        p++;
+        n--;
+    }
+    u32* q = (u32*)p;
+    for (const u32* const e = q + (n >> 1); q < e; q++) *q = TILE2(*q);
+    if (n & 1) *(u16*)q = (u16)TILE2(*(u16*)q);
+#undef TILE2
 }
 
 // Flat rectangle (TILE family).
@@ -1029,6 +1136,20 @@ SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, in
         return;
     }
 
+    if (semi && psyz_tex_rows && !st.mask_check) {
+        const u32 f = (u32)(v->r >> 3 | v->g >> 3 << 5 | v->b >> 3 << 10) * 0x10001u;
+        u16* p = vram + ya * VRAM_W + xa;
+        for (int y = ya; y <= yb; y++, p += VRAM_W) {
+            if (abr == 0) tile_blend_row(p, xb - xa + 1, f, 0);
+            else if (abr == 1) tile_blend_row(p, xb - xa + 1, f, 1);
+            else if (abr == 2) tile_blend_row(p, xb - xa + 1, f, 2);
+            else tile_blend_row(p, xb - xa + 1, f >> 2 & 0x1CE71CE7, 1);
+        }
+#if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
+        psyz_flat_px += (unsigned)((xb - xa + 1) * (yb - ya + 1));
+#endif
+        return;
+    }
     for (int y = ya; y <= yb; y++) {
         u16* row = vram + y * VRAM_W;
         for (int x = xa; x <= xb; x++) {
@@ -1917,6 +2038,43 @@ __attribute__((noinline)) SOFT_RASTER_IRAM static void tri_flat_rows(const TriRo
 #undef SPAN_PIX
     }
 }
+/* a run of one colour over what is there, f that colour twice */
+static inline __attribute__((always_inline)) void blend_run(u16* p, int n, u32 f, int abr) {
+    if (abr == 0) tile_blend_row(p, n, f, 0);
+    else if (abr == 1) tile_blend_row(p, n, f, 1);
+    else if (abr == 2) tile_blend_row(p, n, f, 2);
+    else tile_blend_row(p, n, f >> 2 & 0x1CE71CE7, 1);
+}
+/* Untextured, over what is there. MGS darkens the edges of the picture with
+ * these: gradients that go down it, so that a row has one colour. */
+__attribute__((noinline)) static void tri_blend_rows(const TriRows* q, int gouraud, int abr) {
+    TriEdges e = q->e;
+    attr_t rrow = q->rrow, grow = q->grow, brow = q->brow;
+    const attr_t rdx = q->rdx, gdx = q->gdx, bdx = q->bdx;
+    const u32 flat = (u32)(q->r8 >> 3 | q->g8 >> 3 << 5 | q->b8 >> 3 << 10);
+#define BLEND_LIGHT(r, g, b) ((r) >> 27 | ((g) >> 27) << 5 | ((b) >> 27) << 10)
+    for (int y = e.y0; y <= e.y1; y++, rrow += q->rdy, grow += q->gdy, brow += q->bdy) {
+        int xl, xr;
+        if (!tri_row(&e, y, &xl, &xr)) {
+            continue;
+        }
+#ifdef SOFT_RASTER_PROF_SPANS
+        q->prof[1] += (unsigned)(xr - xl);
+#endif
+        u16* p = vram + y * VRAM_W + xl;
+        int n = xr - xl;
+        if (!gouraud || !(rdx | gdx | bdx)) {
+            blend_run(p, n, (gouraud ? BLEND_LIGHT(rrow, grow, brow) : flat) * 0x10001u, abr);
+            continue;
+        }
+        attr_t ri = rrow + (attr_t)xl * rdx, gi = grow + (attr_t)xl * gdx, bi = brow + (attr_t)xl * bdx;
+        for (; n > 0; n--, p++, ri += rdx, gi += gdx, bi += bdx) {
+            blend_run(p, 1, BLEND_LIGHT(ri, gi, bi) * 0x10001u, abr);
+        }
+    }
+#undef BLEND_LIGHT
+}
+
 // Generic loop: the reference the specialised paths match.
 __attribute__((noinline)) static void tri_generic_rows(const Tex* t, const TriRows* q, int textured,
                                                        int gouraud, int semi, int tex_mode) {
@@ -2293,6 +2451,11 @@ SOFT_RASTER_IRAM static void raster_tri(const SV* a, const SV* b, const SV* c, i
     if (!textured && !semi && !S->mask_check && (!S->mask_or || psyz_tex_rows)) {
         tri_flat_rows(&q, gouraud);
         PSLOT_ADD(PSLOT_FLAT, pl_t0, prof_acc[1]);
+        return;
+    }
+    if (!textured && semi && !S->mask_check && psyz_tex_rows) {
+        tri_blend_rows(&q, gouraud, (cur_tpage >> 5) & 3);
+        PSLOT_ADD(PSLOT_FLAT_GEN, pl_t0, prof_acc[1]);
         return;
     }
     tri_generic_rows(&t, &q, textured, gouraud, semi, tex_mode);
