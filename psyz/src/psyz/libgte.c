@@ -612,9 +612,10 @@ static void RTPS_vertex(SVECTOR* v, int sf, int lm, int depth_cue) {
     (((mtx)->m[i][0] * (x) + (mtx)->m[i][1] * (y) + (mtx)->m[i][2] * (z)) >> 12)
 
 typedef struct {
-    int x, y, z;   // MAC1..3, and IR1..3
-    int sx, sy;    // on the screen
-    int div;       // H / SZ3, 16.16
+    int x, y, z;          // MAC1..3
+    int ir1, ir2, ir3;    // and those in 16 bits
+    int sz, sx, sy;       // SZ3, and on the screen
+    int div;              // H / SZ3, 16.16
 } NearVertex;
 
 // RTPS_vertex with sf=1 and lm=0, for a point where nothing saturates and that
@@ -658,12 +659,93 @@ GTE_INLINE int rtps_near(const SVECTOR* v, NearVertex* o) {
     const int sy = (int)((unsigned)OFY + (unsigned)((div * y) >> 16));
     if (!GTE_LIKELY(((unsigned)(sx + 0x400) | (unsigned)(sy + 0x400)) <= 0x7FF))
         return 0;
-    o->x = x;
-    o->y = y;
-    o->z = z;
+    o->x = o->ir1 = x;
+    o->y = o->ir2 = y;
+    o->z = o->ir3 = o->sz = z;
     o->sx = sx;
     o->sy = sy;
     o->div = div;
+    return 1;
+}
+
+// The same for a point beside the screen, behind it or right before it: what is
+// too large is clamped, as in RTPS_vertex, and its flags are added to *flag.
+// Returns 0 where 32 bits are not enough for MAC1..3 or the offsets.
+static int rtps_clamped(const SVECTOR* v, NearVertex* o, unsigned* flag) {
+    const int vx = v->vx, vy = v->vy, vz = v->vz;
+    // (the rows are less than 80000h: so far from the ends of 32 bits, no sum
+    // overflows, nor the 44 bits of the original's)
+#define GTE_FAR(t) ((unsigned)(t) + 0x40000000u > 0x7FFFFFFFu)
+    if (!GTE_NEAR(vx, vy, vz) || GTE_FAR(M.t[0]) || GTE_FAR(M.t[1]) ||
+        GTE_FAR(M.t[2]) || GTE_FAR(OFX) || GTE_FAR(OFY))
+        return 0;
+#undef GTE_FAR
+    const int x = M.t[0] + GTE_ROW(&M, 0, vx, vy, vz);
+    const int y = M.t[1] + GTE_ROW(&M, 1, vx, vy, vz);
+    const int z = M.t[2] + GTE_ROW(&M, 2, vx, vy, vz);
+    unsigned f = 0;
+#define GTE_CLAMP(v, lo, hi, bit)                                              \
+    ((v) < (lo) ? (f |= (bit), (lo)) : (v) > (hi) ? (f |= (bit), (hi)) : (v))
+    const int ir1 = GTE_CLAMP(x, -0x8000, 0x7FFF, FLAG_IR1_SAT);
+    const int ir2 = GTE_CLAMP(y, -0x8000, 0x7FFF, FLAG_IR2_SAT);
+    const int ir3 = GTE_CLAMP(z, -0x8000, 0x7FFF, FLAG_IR3_SAT);
+    const int sz = GTE_CLAMP(z, 0, 0xFFFF, FLAG_SZ3_OTZ_SAT);
+
+    int div = 0x1FFFF;
+    if (H >= sz * 2) {
+        f |= FLAG_DIV_OVF;
+    } else {
+        unsigned d = (unsigned)sz, n = H;
+        if (d < 0x100)
+            d <<= 8, n <<= 8;
+        if (d < 0x1000)
+            d <<= 4, n <<= 4;
+        if (d < 0x4000)
+            d <<= 2, n <<= 2;
+        if (d < 0x8000)
+            d <<= 1, n <<= 1;
+        const unsigned u = unr_table[(d - 0x7FC0) >> 7] + 0x101;
+        d = (0x2000080u - d * u) >> 8;
+        d = (0x0000080u + d * u) >> 8;
+        const unsigned q =
+            (unsigned)(((unsigned long long)n * d + 0x8000u) >> 16);
+        div = q > 0x1FFFF ? 0x1FFFF : (int)q;
+    }
+
+    // (MAC0 is this with 16 more bits: beyond 32 bits when this is beyond 16)
+    int sx = OFX + (int)(((long long)div * ir1) >> 16);
+    int sy = OFY + (int)(((long long)div * ir2) >> 16);
+    if (sx > 0x7FFF || sy > 0x7FFF)
+        f |= FLAG_MAC0_OVF_POS;
+    if (sx < -0x8000 || sy < -0x8000)
+        f |= FLAG_MAC0_OVF_NEG;
+    sx = GTE_CLAMP(sx, -0x400, 0x3FF, FLAG_SX2_SAT);
+    sy = GTE_CLAMP(sy, -0x400, 0x3FF, FLAG_SY2_SAT);
+#undef GTE_CLAMP
+    *flag |= f;
+    o->x = x;
+    o->y = y;
+    o->z = z;
+    o->ir1 = ir1;
+    o->ir2 = ir2;
+    o->ir3 = ir3;
+    o->sz = sz;
+    o->sx = sx;
+    o->sy = sy;
+    o->div = div;
+    return 1;
+}
+
+GTE_INLINE int rtps_32(const SVECTOR* v, NearVertex* o, unsigned* flag) {
+    if (GTE_LIKELY(rtps_near(v, o)))
+        return 1;
+    // (copies: *o and *flag stay in registers for the way above)
+    NearVertex c;
+    unsigned f = 0;
+    if (!rtps_clamped(v, &c, &f))
+        return 0;
+    *o = c;
+    *flag |= f;
     return 1;
 }
 
@@ -672,10 +754,10 @@ GTE_INLINE void rtps_near_last(const NearVertex* o) {
     MAC1 = o->x;
     MAC2 = o->y;
     MAC3 = o->z;
-    IR1 = (short)o->x;
-    IR2 = (short)o->y;
-    IR3 = (short)o->z;
-    SZ3 = (unsigned short)o->z;
+    IR1 = (short)o->ir1;
+    IR2 = (short)o->ir2;
+    IR3 = (short)o->ir3;
+    SZ3 = (unsigned short)o->sz;
     SX2 = SXP = (short)o->sx;
     SY2 = SYP = (short)o->sy;
     const long long m0 = (long long)o->div * DQA + (long long)DQB;
@@ -698,8 +780,10 @@ static void RTPS(unsigned int cmd25) {
     int sf = (cmd25 >> 19) & 1;
     int lm = (cmd25 >> 10) & 1;
     NearVertex a;
+    unsigned flag = 0;
     FLAG = 0;
-    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_near(&V0, &a))) {
+    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_32(&V0, &a, &flag))) {
+        FLAG = flag;
         SZ0 = SZ1;
         SZ1 = SZ2;
         SZ2 = SZ3;
@@ -720,12 +804,14 @@ static void RTPT(unsigned int cmd25) {
     int sf = (cmd25 >> 19) & 1;
     int lm = (cmd25 >> 10) & 1;
     NearVertex a, b, c;
+    unsigned flag = 0;
     FLAG = 0;
-    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_near(&V0, &a) &&
-                   rtps_near(&V1, &b) && rtps_near(&V2, &c))) {
+    if (GTE_LIKELY(RTPS_IS_USUAL(cmd25) && rtps_32(&V0, &a, &flag) &&
+                   rtps_32(&V1, &b, &flag) && rtps_32(&V2, &c, &flag))) {
+        FLAG = flag;
         SZ0 = SZ3;
-        SZ1 = (unsigned short)a.z;
-        SZ2 = (unsigned short)b.z;
+        SZ1 = (unsigned short)a.sz;
+        SZ2 = (unsigned short)b.sz;
         SX0 = (short)a.sx;
         SY0 = (short)a.sy;
         SX1 = (short)b.sx;
