@@ -736,9 +736,10 @@ volatile int psyz_pending_rcnt;
  * no register changes (the platform pulls up to the time of each register
  * write before making it), so each voice runs through the block with its
  * pitch and volumes read once, and the frames are mixed after. The sums are
- * the same integers in another order: the output is spu_tick's. (One
- * difference: a voice reading the capture area sees the block's captures
- * only after the block; nothing plays from there.) */
+ * the same integers in another order: the output is spu_tick's. (Two
+ * differences: a voice reading the capture area sees the block's captures
+ * only after the block, but nothing plays from there; and CD audio is asked
+ * for once a block, so one that has run dry comes back up to a block later.) */
 /* An ADPCM block as spu_adpcm_decode_block does it, a word of samples at a time
  * and with the multiplications its filter needs. `block` is aligned to 4. */
 #if defined(__GNUC__) || defined(__clang__)

@@ -197,10 +197,14 @@ extern unsigned sotn_move_count, sotn_exeque_count;
 #endif
 
 #ifdef ESP_PLATFORM
-/* Wait until the worker has finished the batch it holds (no-op without one). */
+/* Wait until the worker has finished the batch it holds (no-op without one).
+ * Told again if that takes long: the task that launched it may have been stopped
+ * between the flag and the notification (the lead ignores one too many). */
 static void psyz_wait_raster(void) {
     while (raster_busy) {
-        xSemaphoreTake(raster_done, portMAX_DELAY);
+        if (xSemaphoreTake(raster_done, pdMS_TO_TICKS(100)) != pdTRUE && raster_busy && raster_task) {
+            xTaskNotifyGive(raster_task);
+        }
     }
 }
 
@@ -643,14 +647,15 @@ static void front_bind(void) {
 }
 static void front_free(void) {
     Draw_FrontFree();
-    free(front_mem);
+    heap_caps_free(front_mem);
     front_mem = NULL;
     front_on = 0;
 }
 static void front_alloc(void) {
     const size_t arenas = (FRONT_ARENA + HELPER_ARENA) * sizeof(u32);
     if (!front_want || !raster_task0 || front_mem) return;
-    front_mem = heap_caps_malloc(FRONT_PAGES * FRONT_PAGE + arenas + SEG_MAX * sizeof *front_prim, MALLOC_CAP_SPIRAM);
+    /* (the pages first, on a cache line) */
+    front_mem = heap_caps_aligned_alloc(128, FRONT_PAGES * FRONT_PAGE + arenas + SEG_MAX * sizeof *front_prim, MALLOC_CAP_SPIRAM);
     if (!front_mem || !Draw_FrontInit()) {
         printf("[gpu] no memory to draw front to back\n");
         front_free();

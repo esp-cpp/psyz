@@ -20,7 +20,7 @@
 // Rows are independent: two cores can draw different rows of a list at the same
 // time (Draw_FrontRows), each with an arena of its own; of VRAM and of the bits
 // they write only their own rows. All else they share is only read by then, but
-// for a flag that both can only set (psyz_fb_texture_seen); with SOFT_CLUT_CACHE
+// for flags that both can only set (psyz_fb_texture_seen, front_far); with SOFT_CLUT_CACHE
 // a core also takes that cache's memory at its first use.
 // To save each a look at what is not in its rows, a primitive can come with the
 // bands (of FRONT_BAND rows) that it is in.
@@ -311,10 +311,12 @@ void Draw_FrontTexels(void* memory, int pages) {
     memset(front_far, 0, sizeof front_far);
     front_forget_pal8();
 }
-/* whether a palette of so many colours has something in there */
+/* whether a palette of so many colours has something in there (one that goes
+ * over VRAM's right side goes on at the left, a row below) */
 static inline int front_over(unsigned clut, int colours, int x, int y, int w, int h) {
     const int px = (int)(clut & 0x3F) * 16, py = (int)(clut >> 6 & 0x1FF);
-    return (unsigned)(py - y) < (unsigned)h && px < x + w && px + colours > x;
+    if ((unsigned)(py - y) < (unsigned)h && px < x + w && px + colours > x) return 1;
+    return px + colours > VRAM_W && (unsigned)(py + 1 - y) < (unsigned)h && x < px + colours - VRAM_W;
 }
 /* (a restored state can have the number of a list that is still to come) */
 static void front_forget_pal8(void) {
@@ -803,7 +805,7 @@ static void front_flat_blend1(const Front* F, const FrontTri* T, const u32* r, c
 static void front_flat_blend2(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_flat_blend(F, T, r, end, 2); }
 
 /* light from the corners, all of the palette is drawn: over what is there, or
- * half and half with it, two pixels a round */
+ * half and half with it, a pixel a round */
 static inline __attribute__((always_inline)) void front_rgb_solid(const Front* F, const FrontTri* T, const u32* r,
                                                                   const u32* end, const int two, const int some, const int clamp, const int eight) {
     u16* const dst = F->dst;
@@ -1173,7 +1175,7 @@ static void front_choose(Front* F, FrontTri* T, int gouraud, u32 brightest, int 
     const int win = (T->state & 0xFFFFF) != 0;
     T->pal = p->pixel;
     if (T->semi && !p->stp) T->semi = 0;
-    if (p->zero && !front_far[T->tpage & 31]) __atomic_store_n(&front_far[T->tpage & 31], FAR_ASKED, __ATOMIC_RELAXED);
+    if (p->zero && !__atomic_load_n(&front_far[T->tpage & 31], __ATOMIC_RELAXED)) __atomic_store_n(&front_far[T->tpage & 31], FAR_ASKED, __ATOMIC_RELAXED);
     T->none = p->none;
     if (gouraud) {
         if (win || (T->semi && (abr || p->stp == 2))) return;
