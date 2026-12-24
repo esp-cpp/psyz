@@ -371,6 +371,43 @@ typedef unsigned soft_gen_t;
 #define GEN_LOAD(g) ((unsigned)__atomic_load_n(&(g), __ATOMIC_ACQUIRE))
 #endif
 static soft_gen_t tex_gen = 1;
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
+#include "soc/soc_caps.h"
+/* The internal heap also covers the P4's LP SRAM, which is much slower to
+ * read than the main SRAM or the TCM. Which one an allocation gets depends on
+ * what else is allocated, so a few KB less free RAM (the USB drive's buffers)
+ * once put a cache there and made sprites four times slower. Keep only a
+ * block in the main SRAM or the TCM: hold each other one while asking again,
+ * so the allocator moves on, then hand them all back. And take them before
+ * the game starts (Draw_ClutCacheInit()): by its first textured primitive the
+ * main SRAM may have no 4 KB left. */
+static inline bool fast_ram(const void* p) {
+#if SOC_MEM_SPM_SUPPORTED
+    if (esp_ptr_in_spm(p)) {
+        return true;
+    }
+#endif
+    return esp_ptr_in_dram(p);
+}
+static inline void* fast_alloc(size_t bytes, uint32_t caps) {
+    void* rejects[32]; /* the P4's LP SRAM alone holds 7 of the 4 KB caches */
+    int n = 0;
+    void* p;
+    while ((p = heap_caps_malloc(bytes, caps)) && !fast_ram(p) && n < 32) {
+        rejects[n++] = p;
+    }
+    if (p && !fast_ram(p)) {
+        heap_caps_free(p);
+        p = NULL;
+    }
+    while (n > 0) {
+        heap_caps_free(rejects[--n]);
+    }
+    return p;
+}
+#endif
 #ifndef SOFT_CLUT_CACHE_CAPS
 #define SOFT_CLUT_CACHE_CAPS MALLOC_CAP_INTERNAL /* where the board keeps the CLUT cache */
 #endif
@@ -382,48 +419,13 @@ static soft_gen_t tex_gen = 1;
 /* a platform may place this file's statics in PSRAM wholesale (a linker
  * fragment covering the archive); the cache is the one thing that must be
  * internal, so it is taken from the internal heap on first use */
-#include "esp_heap_caps.h"
-#include "esp_memory_utils.h"
-#include "soc/soc_caps.h"
 static u16 (*clut_cache_c[2])[256];
 #define clut_cache clut_cache_c[soft_core()]
-/* The internal heap also covers the P4's LP SRAM, which is much slower to
- * read than the main SRAM or the TCM. Which one an allocation gets depends on
- * what else is allocated, so a few KB less free RAM (the USB drive's buffers)
- * once put a cache there and made sprites four times slower. Keep only a
- * block in the main SRAM or the TCM: hold each other one while asking again,
- * so the allocator moves on, then hand them all back. And take them before
- * the game starts (Draw_ClutCacheInit()): by its first textured primitive the
- * main SRAM may have no 4 KB left. */
-static inline bool clut_cache_fast(const void* p) {
-#if SOC_MEM_SPM_SUPPORTED
-    if (esp_ptr_in_spm(p)) {
-        return true;
-    }
-#endif
-    return esp_ptr_in_dram(p);
-}
-static void* clut_cache_alloc(size_t bytes) {
-    void* rejects[32]; /* the P4's LP SRAM alone holds 7 of the 4 KB caches */
-    int n = 0;
-    void* p;
-    while ((p = heap_caps_malloc(bytes, SOFT_CLUT_CACHE_CAPS)) && !clut_cache_fast(p) && n < 32) {
-        rejects[n++] = p;
-    }
-    if (p && !clut_cache_fast(p)) {
-        heap_caps_free(p);
-        p = NULL;
-    }
-    while (n > 0) {
-        heap_caps_free(rejects[--n]);
-    }
-    return p;
-}
 static u8 clut_cache_tried_c[2]; /* do not ask the heap again on every primitive */
 void Draw_ClutCacheInit(void) {
     for (int c = 0; c < 2; c++) {
         if (!clut_cache_c[c]) {
-            clut_cache_c[c] = clut_cache_alloc(8 * 256 * sizeof(u16));
+            clut_cache_c[c] = fast_alloc(8 * 256 * sizeof(u16), SOFT_CLUT_CACHE_CAPS);
         }
         clut_cache_tried_c[c] = 1;
     }
@@ -432,8 +434,8 @@ void Draw_ClutCacheInit(void) {
     }
 }
 #else
-static u16 clut_cache_storage[8][256];
-#define clut_cache clut_cache_storage
+static u16 clut_cache_storage_c[2][8][256];
+#define clut_cache clut_cache_storage_c[soft_core()]
 void Draw_ClutCacheInit(void) {}
 #endif
 static u16 clut_cache_key_c[2][8] = {{0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF},
@@ -451,13 +453,43 @@ static void clut_cache_flush(void) {
         }
     }
 }
+static inline const u16* clut_cached(u16 id, const u16* src, int n) {
 #ifdef ESP_PLATFORM
+    if (!clut_cache) {
+        if (!clut_cache_tried_c[soft_core()]) {
+            clut_cache_tried_c[soft_core()] = 1;
+            clut_cache = fast_alloc(8 * 256 * sizeof(u16), SOFT_CLUT_CACHE_CAPS);
+        }
+        if (!clut_cache) {
+            return src;
+        }
+        clut_cache_flush();
+    }
+#endif
+    for (int i = 0; i < 8; i++) {
+        if (clut_cache_key[i] == id) {
+            return clut_cache[i];
+        }
+    }
+    int slot = clut_cache_next++ & 7;
+    memcpy(clut_cache[slot], src, n * sizeof(u16));
+    clut_cache_key[slot] = id;
+    return clut_cache[slot];
+}
+#else
+#define clut_cache_flush()
+void Draw_ClutCacheInit(void) {}
+#endif
+#ifdef ESP_PLATFORM
+#ifdef SOFT_CLUT_CACHE
 /* for save states: the cache memory is this run's, its contents stale */
 void** Draw_ClutCacheSlot(void) { return (void**)clut_cache_c; } /* both cores' */
+#endif
 /* at cart shutdown: every heap allocation of the rasterizer (the statics
  * holding the pointers are reset before the next launch) */
 void Draw_FreeCaches(void) {
     GEN_BUMP(tex_gen); /* tex_from's memo points into the palette caches freed here */
+#ifdef SOFT_CLUT_CACHE
     for (int c = 0; c < 2; c++) {
         free(clut_cache_c[c]);
         clut_cache_c[c] = NULL;
@@ -465,6 +497,7 @@ void Draw_FreeCaches(void) {
             clut_cache_key_c[c][i] = 0xFFFF;
         }
     }
+#endif
 #ifdef SOFT_TILED_TEX
     free(vram_tiled);
     vram_tiled = NULL;
@@ -489,39 +522,8 @@ void Draw_FlushCaches(void) {
 #else
     mip_flush();
 #endif
-    for (int c = 0; c < 2; c++) {
-        for (int i = 0; i < 8; i++) {
-            clut_cache_key_c[c][i] = 0xFFFF;
-        }
-    }
+    clut_cache_flush();
 }
-#endif
-static inline const u16* clut_cached(u16 id, const u16* src, int n) {
-#ifdef ESP_PLATFORM
-    if (!clut_cache) {
-        if (!clut_cache_tried_c[soft_core()]) {
-            clut_cache_tried_c[soft_core()] = 1;
-            clut_cache = clut_cache_alloc(8 * 256 * sizeof(u16));
-        }
-        if (!clut_cache) {
-            return src;
-        }
-        clut_cache_flush();
-    }
-#endif
-    for (int i = 0; i < 8; i++) {
-        if (clut_cache_key[i] == id) {
-            return clut_cache[i];
-        }
-    }
-    int slot = clut_cache_next++ & 7;
-    memcpy(clut_cache[slot], src, n * sizeof(u16));
-    clut_cache_key[slot] = id;
-    return clut_cache[slot];
-}
-#else
-#define clut_cache_flush()
-void Draw_ClutCacheInit(void) {}
 #endif
 
 // ---- pixel write -----------------------------------------------------------
@@ -981,8 +983,11 @@ SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, in
     int xb = x0 + w - 1 > st.x1 ? st.x1 : x0 + w - 1;
     int ya = y0 < st.y0 ? st.y0 : y0;
     int yb = y0 + h - 1 > st.y1 ? st.y1 : y0 + h - 1;
+    if (xa > xb || ya > yb) {
+        return;
+    }
     tex_mark_dirty(xa, ya, xb, yb);
-    if (xa <= xb && ya <= yb) PSLOT_PX(PSLOT_TILE, (xb - xa + 1) * (yb - ya + 1));
+    PSLOT_PX(PSLOT_TILE, (xb - xa + 1) * (yb - ya + 1));
 
     /* Opaque fill: nothing to read, nothing to interpolate, one colour for
      * every pixel -- so the general per-pixel path is all overhead. It matters
@@ -994,7 +999,7 @@ SOFT_RASTER_IRAM static void raster_tile(const SV* v, int w, int h, int semi, in
      * is bit-for-bit what put_flat produced. */
     if (!semi && MASK_FAST()) {
         u16 c = (u16)((v->r >> 3) | ((v->g >> 3) << 5) | ((v->b >> 3) << 10) | st.mask_or);
-        if (xa <= xb && ya <= yb && soft_fill_hw(xa, ya, xb - xa + 1, yb - ya + 1, c)) {
+        if (soft_fill_hw(xa, ya, xb - xa + 1, yb - ya + 1, c)) {
 #if defined(ESP_PLATFORM) && !defined(SOFT_RASTER_NO_STATS)
             psyz_flat_px += (unsigned)((xb - xa + 1) * (yb - ya + 1));
 #endif
@@ -2347,6 +2352,12 @@ static inline int vram_clamp_h(const PS1_RECT* rect) {
     return h < 0 ? 0 : (h > VRAM_H ? VRAM_H : h);
 }
 
+// A rect over VRAM's right side goes on in the row below; the last row has none.
+static inline int vram_row_w(const PS1_RECT* rect, int y) {
+    const int last = ((rect->y + y) & (VRAM_H - 1)) == VRAM_H - 1;
+    return last && rect->x + rect->w > VRAM_W ? VRAM_W - rect->x : rect->w;
+}
+
 static void soft_clear_image(const PS1_RECT* rect, u8 r, u8 g, u8 b) {
     GEN_BUMP(mclut_gen); /* modulated palettes may be stale */
     clut_cache_flush();
@@ -2423,7 +2434,7 @@ static void soft_load_image(const PS1_RECT* rect, const u16* src) {
     tex_mark_dirty(rect->x, rect->y, rect->x + w - 1, rect->y + h - 1);
     for (int y = 0; y < h; y++) {
         u16* dst = vram + ((rect->y + y) & (VRAM_H - 1)) * VRAM_W + rect->x;
-        memcpy(dst, src, (size_t)rect->w * 2);
+        memcpy(dst, src, (size_t)vram_row_w(rect, y) * 2);
         src += rect->w;
     }
 }
@@ -2437,7 +2448,7 @@ static void soft_store_image(const PS1_RECT* rect, u16* dst) {
     for (int y = 0; y < h; y++) {
         const u16* src =
             vram + ((rect->y + y) & (VRAM_H - 1)) * VRAM_W + rect->x;
-        memcpy(dst, src, (size_t)rect->w * 2);
+        memcpy(dst, src, (size_t)vram_row_w(rect, y) * 2);
         dst += rect->w;
     }
 }
