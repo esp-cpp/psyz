@@ -153,6 +153,13 @@ static void psyz_helper_loop(void);
 #define HELPER_ARENA (1u << 14)  /* ... and the helper's, for a band at a time */
 #define FRONT_MIN 16             /* fewer primitives are drawn in order ... */
 #define FRONT_MIN_PX 1000        /* ... but for large blended sprites (text over the picture) */
+/* A list goes over a piece several times: its opaque primitives, then its blended
+ * ones. The rows are 2 KB apart in VRAM, which leaves the ESP32-P4's L2 cache room
+ * for some 130 of them, less what textures and the game take: in larger pieces
+ * the picture comes from PSRAM two to four times. */
+#ifndef FRONT_PIECE
+#define FRONT_PIECE 3            /* bands the lead takes at a time, at most */
+#endif
 static int front_want;           /* asked for */
 static int front_on;             /* ... and done, in the batch the lead has */
 static int front_stale = 1;      /* VRAM was written to without it knowing */
@@ -1240,7 +1247,8 @@ static void seg_share(int nb) {
      * to take (its recent share), less one it may take if it is free:
      * while the game keeps core 0 busy the lead draws in about two
      * passes instead of one per band. Then a band at a time, the helper
-     * taking from the back. */
+     * taking from the back. (Front to back each claim is such a run, but
+     * of FRONT_PIECE bands at most.) */
     uint32_t mine = 0;
     int first = 1;
     for (;;) {
@@ -1248,10 +1256,17 @@ static void seg_share(int nb) {
         const uint32_t lo = s & 0xFF, hi = (s >> 8) & 0xFF;
         if (lo >= hi) break;
         uint32_t k = 1;
+#ifdef PSYZ_SOFT_FRONT
+        if (first || front_now) {
+#else
         if (first) {
+#endif
             k = (hi - lo) * (256 - helper_share) / 256;
             k = k > 1 ? k - 1 : 1;
         }
+#ifdef PSYZ_SOFT_FRONT
+        if (front_now && k > FRONT_PIECE) k = FRONT_PIECE;
+#endif
         if (!__atomic_compare_exchange_n(&seg_claim, &s, s + k, 0, __ATOMIC_ACQ_REL,
                                          __ATOMIC_ACQUIRE))
             continue;
