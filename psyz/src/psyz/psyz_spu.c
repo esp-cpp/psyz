@@ -736,69 +736,160 @@ volatile int psyz_pending_rcnt;
  * no register changes (the platform pulls up to the time of each register
  * write before making it), so each voice runs through the block with its
  * pitch and volumes read once, and the frames are mixed after. The sums are
- * the same integers in another order: the output is spu_tick's. (One
- * difference: a voice reading the capture area sees the block's captures
- * only after the block; nothing plays from there.) */
+ * the same integers in another order: the output is spu_tick's. (Two
+ * differences: a voice reading the capture area sees the block's captures
+ * only after the block, but nothing plays from there; and CD audio is asked
+ * for once a block, so one that has run dry comes back up to a block later.) */
+/* An ADPCM block as spu_adpcm_decode_block does it, a word of samples at a time
+ * and with the multiplications its filter needs. `block` is aligned to 4. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef unsigned __attribute__((may_alias)) AdpcmWord;
+#else
+typedef unsigned AdpcmWord;
+#endif
+static void adpcm_block(const u8* block, short* hist1, short* hist2, short* out) {
+#ifndef PLATFORM_LE
+    spu_adpcm_decode_block(block, hist1, hist2, out, NULL);
+    return;
+#endif
+    static const signed char pos[5] = {0, 60, 115, 98, 122};
+    static const signed char neg[5] = {0, 0, -52, -55, -60};
+    const int shift_in = block[0] & 0x0F;
+    const int down = 28 - (shift_in > 12 ? 9 : 12 - shift_in);
+    int filter = (block[0] >> 4) & 0x07;
+    if (filter > 4)
+        filter = 4;
+    int prev = *hist1, prev2 = *hist2;
+    /* the first two bytes are the header */
+    unsigned w = *(const AdpcmWord*)block >> 16;
+    int left = 4;
+    const AdpcmWord* next = (const AdpcmWord*)block + 1;
+    const short* const end = out + ADPCM_BLOCK_SAMPLES;
+    if (filter == 0) {
+        for (;;) {
+            do {
+                *out++ = (short)((int)(w << 28) >> down);
+                w >>= 4;
+            } while (--left);
+            if (out == end)
+                break;
+            w = *next++;
+            left = 8;
+        }
+        prev = end[-1];
+        prev2 = end[-2];
+    } else {
+        const int f0 = pos[filter], f1 = neg[filter];
+        for (;;) {
+            do { /* two at a time: no moving of the history */
+                int s = ((int)(w << 28) >> down) + ((prev * f0) >> 6) + ((prev2 * f1) >> 6);
+                prev2 = clamp16(s);
+                s = ((int)(w << 24 & 0xF0000000u) >> down) + ((prev2 * f0) >> 6) + ((prev * f1) >> 6);
+                prev = clamp16(s);
+                out[0] = (short)prev2;
+                out[1] = (short)prev;
+                out += 2;
+                w >>= 8;
+            } while (left -= 2);
+            if (out == end)
+                break;
+            w = *next++;
+            left = 8;
+        }
+    }
+    *hist1 = (short)prev;
+    *hist2 = (short)prev2;
+}
+
+/* voice_fetch's work at the end of a block: the next one into out (28 samples),
+ * or 0 where the voice stops */
+static __attribute__((noinline)) int voice_next_block(VoiceState* vs, short* out) {
+    if (!vs->needs_decode && (vs->block_flags & 0x01)) {
+        if (!(vs->block_flags & 0x02)) {
+            vs->active = 0;
+            spu.active_mask &= ~(1u << (vs - spu.voice));
+            return 0;
+        }
+        vs->cur_addr = vs->repeat_addr;
+    }
+    unsigned block[ADPCM_BLOCK_BYTES / 4];
+    const u8* src = &spu.ram[vs->cur_addr];
+    spu_irq_check(vs->cur_addr);
+    /* (the address registers count 8 bytes: aligned) */
+    if (vs->cur_addr > PSYZ_SPU_RAM_SIZE - ADPCM_BLOCK_BYTES) {
+        Psyz_SpuMemRead(vs->cur_addr, block, ADPCM_BLOCK_BYTES);
+        src = (const u8*)block;
+    }
+    vs->block_flags = src[1];
+    adpcm_block(src, &vs->hist1, &vs->hist2, out);
+    if (vs->block_flags & 0x04) {
+        vs->repeat_addr = vs->cur_addr;
+    }
+    vs->cur_addr = (vs->cur_addr + ADPCM_BLOCK_BYTES) & (PSYZ_SPU_RAM_SIZE - 1);
+    vs->needs_decode = 0;
+    return 1;
+}
+
 /* one voice through the block: voice_step + voice_envelope_step + the mix
- * of spu_block's loop, with the voice's state in locals */
+ * of spu_block's loop, with the voice's state in locals. The samples lie in a
+ * row, the gauss window's four and what is decoded after them: which four an
+ * output sample is made of is the whole part of the pitch counter. */
 static inline __attribute__((always_inline)) int voice_run(
     int v, int n, int* left, int* right, short* cap, int vol_l, int vol_r) {
     VoiceState* vs = &spu.voice[v];
     const unsigned pitch = _spu_RXX->rxx.voice[v].pitch & 0x3FFF;
     const unsigned sinc = pitch ? pitch << 4 : 1;
     vs->sinc = sinc;
-    unsigned spos = vs->spos;
-    // the gauss window oldest to newest, in registers: no ring index
-    const unsigned gpos = vs->gpos;
-    int g0 = vs->gwin[gpos & 3], g1 = vs->gwin[(gpos + 1) & 3];
-    int g2 = vs->gwin[(gpos + 2) & 3], g3 = vs->gwin[(gpos + 3) & 3];
-    // the decoded block's samples are read here until it runs out; then
-    // voice_fetch (block ends, loops, decoding) takes over
-    const short* const samples = vs->samples;
-    unsigned idx = vs->sample_idx;
-    unsigned lim = vs->needs_decode ? 0 : ADPCM_BLOCK_SAMPLES;
+    short row[4 + ADPCM_BLOCK_SAMPLES];
+    for (int k = 0; k < 4; k++) {
+        row[k] = vs->gwin[(vs->gpos + k) & 3];
+    }
+    /* how many are decoded, and the count (16.16) that is one too many */
+    int have = vs->needs_decode ? 0 : ADPCM_BLOCK_SAMPLES - vs->sample_idx;
+    if (have < 0) { /* (a damaged save state) */
+        have = 0;
+    }
+    if (have > 0) {
+        memcpy(&row[4], &vs->samples[ADPCM_BLOCK_SAMPLES - have], have * sizeof(short));
+    }
+    unsigned count = vs->spos & 0x7FFFF, limit = (unsigned)(have + 1) << 16;
+    int decoded = 0;
     EnvState e = {vs->env_vol, vs->env_counter, vs->env_state, vs->delay_ticks};
     const u16 adsr_lo = vs->adsr_lo, adsr_hi = vs->adsr_hi;
     const u8 key_off = vs->key_off;
     unsigned mask = env_mask(&e, adsr_lo, adsr_hi);
     int active = 1, i = 0;
-// the voice's next pitch-resampled, gauss-interpolated sample into s,
-// fetching as the pitch counter passes whole samples (at the voice's end,
-// active goes 0)
-#define VOICE_ADVANCE()                                                        \
+// all that is decoded is used up: the next block (at the voice's end a zero
+// goes in, and active goes 0: that sample is its last)
+#define VOICE_REFILL()                                                         \
     do {                                                                       \
-        while (spos >= 0x10000) {                                              \
-            int d;                                                             \
-            if (idx < lim) {                                                   \
-                d = samples[idx++];                                            \
-            } else {                                                           \
-                short ds;                                                      \
-                vs->sample_idx = (u8)idx;                                      \
-                const int ok = voice_fetch(vs, &ds);                           \
-                idx = vs->sample_idx;                                          \
-                lim = ADPCM_BLOCK_SAMPLES;                                     \
-                d = ds;                                                        \
-                if (!ok) {                                                     \
-                    g0 = g1, g1 = g2, g2 = g3, g3 = 0;                         \
-                    active = 0;                                                \
-                    spos = 0;                                                  \
-                    break;                                                     \
-                }                                                              \
-            }                                                                  \
-            g0 = g1, g1 = g2, g2 = g3, g3 = d;                                 \
-            spos -= 0x10000;                                                   \
+        for (int k = 0; k < 4; k++) {                                          \
+            row[k] = row[have + k];                                            \
         }                                                                      \
+        count -= (unsigned)have << 16;                                         \
+        if (voice_next_block(vs, &row[4])) {                                   \
+            have = ADPCM_BLOCK_SAMPLES;                                        \
+            decoded = 1;                                                       \
+        } else {                                                               \
+            row[0] = row[1], row[1] = row[2], row[2] = row[3], row[3] = 0;     \
+            count = 0;                                                         \
+            have = 0;                                                          \
+            active = 0;                                                        \
+        }                                                                      \
+        limit = (unsigned)(have + 1) << 16;                                    \
     } while (0)
+// the pitch-resampled, gauss-interpolated sample at count (four weights are
+// 2049 together at most, none is negative: nothing to clamp)
 #define VOICE_GAUSS(s)                                                         \
     do {                                                                       \
-        VOICE_ADVANCE();                                                       \
-        const short* const t = &spu_gauss_tbl[(spos >> 6) & ~3];               \
-        int acc = (t[0] * g0) & ~2047;                                         \
-        acc += (t[1] * g1) & ~2047;                                            \
-        acc += (t[2] * g2) & ~2047;                                            \
-        acc += (t[3] * g3) & ~2047;                                            \
-        spos += sinc;                                                          \
-        s = clamp16(acc >> 12);                                                \
+        const short* const g = &row[count >> 16];                              \
+        const short* const t = &spu_gauss_tbl[(count >> 6) & 0x3FC];           \
+        int acc = (t[0] * g[0]) & ~2047;                                       \
+        acc += (t[1] * g[1]) & ~2047;                                          \
+        acc += (t[2] * g[2]) & ~2047;                                          \
+        acc += (t[3] * g[3]) & ~2047;                                          \
+        count += sinc;                                                         \
+        s = acc >> 12;                                                         \
     } while (0)
     while (i < n && active) {
         // a stretch where the envelope only counts: past the key-on delay,
@@ -808,29 +899,58 @@ static inline __attribute__((always_inline)) int voice_run(
             const int m = k < (unsigned)(n - i) ? (int)k : n - i;
             if (m > 0) {
                 const int off = e.state == ADSR_OFF, vol = e.vol;
-                const int start = i, end = i + m;
+                const int start = i;
+                int end = i + m;
                 if ((off || !vol || (!vol_l && !vol_r)) && !cap) {
                     // silent (a released voice still playing, about a
                     // third of the voices' samples): it only moves on
-                    for (; i < end && active; i++) {
-                        VOICE_ADVANCE();
-                        spos += sinc;
+                    while (i < end) {
+                        if (count >= limit) {
+                            VOICE_REFILL();
+                            if (!active)
+                                end = i + 1;
+                        }
+                        do {
+                            count += sinc;
+                            i++;
+                        } while (i < end && count < limit);
                     }
-                    e.counter += i - start;
-                    continue;
-                }
-                for (; i < end && active; i++) {
-                    short s;
-                    VOICE_GAUSS(s);
-                    if (off) {
-                        s = 0;
+                } else if (!cap && !off) {
+                    while (i < end) {
+                        if (count >= limit) {
+                            VOICE_REFILL();
+                            if (!active)
+                                end = i + 1;
+                        }
+                        do {
+                            int s;
+                            VOICE_GAUSS(s);
+                            s = (s * vol) >> 15;
+                            left[i] += (s * vol_l) >> 15;
+                            right[i] += (s * vol_r) >> 15;
+                            i++;
+                        } while (i < end && count < limit);
                     }
-                    if (cap) {
-                        cap[i] = s;
+                } else {
+                    while (i < end) {
+                        if (count >= limit) {
+                            VOICE_REFILL();
+                            if (!active)
+                                end = i + 1;
+                        }
+                        int s;
+                        VOICE_GAUSS(s);
+                        if (off) {
+                            s = 0;
+                        }
+                        if (cap) {
+                            cap[i] = (short)s;
+                        }
+                        s = (s * vol) >> 15;
+                        left[i] += (s * vol_l) >> 15;
+                        right[i] += (s * vol_r) >> 15;
+                        i++;
                     }
-                    s = (short)(((int)s * vol) >> 15);
-                    left[i] += (s * vol_l) >> 15;
-                    right[i] += (s * vol_r) >> 15;
                 }
                 e.counter += i - start;
                 continue;
@@ -838,7 +958,10 @@ static inline __attribute__((always_inline)) int voice_run(
         }
         // one step with env_step's work, the counter mask kept until the
         // phase or the volume changes
-        short s;
+        if (count >= limit) {
+            VOICE_REFILL();
+        }
+        int s;
         VOICE_GAUSS(s);
         if (e.delay) {
             e.delay--;
@@ -860,27 +983,42 @@ static inline __attribute__((always_inline)) int voice_run(
             s = 0;
         }
         if (cap) {
-            cap[i] = s;
+            cap[i] = (short)s;
         }
-        s = (short)(((int)s * e.vol) >> 15);
+        s = (s * e.vol) >> 15;
         left[i] += (s * vol_l) >> 15;
         right[i] += (s * vol_r) >> 15;
         i++;
     }
 #undef VOICE_GAUSS
-#undef VOICE_ADVANCE
-    vs->sample_idx = (u8)idx;
-    vs->spos = spos;
+#undef VOICE_REFILL
+    /* the last sample's four are the window; what has been counted since is
+     * taken with the next one (voice_step, too, fetches when it needs to) */
+    const unsigned used = (count - sinc) >> 16;
+    vs->sample_idx = (u8)(ADPCM_BLOCK_SAMPLES - have + used);
+    vs->spos = count - (used << 16);
     vs->gpos = 0;
-    vs->gwin[0] = (short)g0;
-    vs->gwin[1] = (short)g1;
-    vs->gwin[2] = (short)g2;
-    vs->gwin[3] = (short)g3;
+    for (int k = 0; k < 4; k++) {
+        vs->gwin[k] = row[used + k];
+    }
+    if (decoded) {
+        memcpy(vs->samples, &row[4], sizeof vs->samples);
+    }
     vs->env_vol = e.vol;
     vs->env_counter = e.counter;
     vs->env_state = e.state;
     vs->delay_ticks = e.delay;
     return i;
+}
+
+/* n samples into one of the four capture buffers in SPU RAM, 400h bytes each,
+ * from the position they all have on */
+static void capture_block(int idx, const short* src, int n) {
+    short* const buf = (short*)&spu.ram[idx * 0x400];
+    const int at = spu.capture_pos >> 1;
+    const int first = n < 0x200 - at ? n : 0x200 - at;
+    memcpy(&buf[at], src, first * sizeof(short));
+    memcpy(buf, &src[first], (n - first) * sizeof(short));
 }
 
 #define SPU_BLOCK 128
@@ -909,43 +1047,58 @@ static void spu_block(short* out, int n) {
     }
     psyz_spu_voices_active = active_last;
 
+    /* CD audio: the ring filled up as far as there is some, once a block */
+    while (spu.cd_ring_count < CD_RING_LOW_WATER) {
+        size_t space = CD_RING_FRAMES - spu.cd_ring_count;
+        size_t write_pos = (spu.cd_ring_read + spu.cd_ring_count) & CD_RING_MASK;
+        size_t chunk = CD_RING_FRAMES - write_pos;
+        if (chunk > space)
+            chunk = space;
+        size_t got = Psyz_CdPullSamples(&spu.cd_ring[write_pos * 2], chunk);
+        if (!got)
+            break;
+        spu.cd_ring_count += got;
+    }
+    const int cd_n = spu.cd_ring_count < (unsigned)n ? (int)spu.cd_ring_count : n;
+
     const unsigned short spucnt = rxx->spucnt;
-    const int mute = !(spucnt & SPU_CTRL_MASK_MUTE_SPU);
-    const int cd_on = (spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE) != 0;
+    if (!(spucnt & SPU_CTRL_MASK_MUTE_SPU)) {
+        memset(left, 0, sizeof(int) * n);
+        memset(right, 0, sizeof(int) * n);
+    }
+    /* the CD's samples go into the mix and the first two capture buffers */
+    {
+        const int cd_on = (spucnt & SPU_CTRL_MASK_CD_AUDIO_ENABLE) != 0;
+        const int cd_l = cd_on ? rxx->cd_vol.left : 0, cd_r = cd_on ? rxx->cd_vol.right : 0;
+        short* const buf = (short*)spu.ram;
+        const unsigned at = spu.capture_pos >> 1;
+        for (int i = 0; i < cd_n; i++) {
+            const short* const f = &spu.cd_ring[((spu.cd_ring_read + i) & CD_RING_MASK) * 2];
+            left[i] += (f[0] * cd_l) >> 15;
+            right[i] += (f[1] * cd_r) >> 15;
+            buf[(at + i) & 0x1FF] = f[0];
+            buf[0x200 + ((at + i) & 0x1FF)] = f[1];
+        }
+        for (int i = cd_n; i < n; i++) {
+            buf[(at + i) & 0x1FF] = 0;
+            buf[0x200 + ((at + i) & 0x1FF)] = 0;
+        }
+        spu.cd_ring_read = (spu.cd_ring_read + cd_n) & CD_RING_MASK;
+        spu.cd_ring_count -= cd_n;
+    }
     const int main_l = clamp15(rxx->main_vol.left), main_r = clamp15(rxx->main_vol.right);
     for (int i = 0; i < n; i++) {
-        if (spu.cd_ring_count < CD_RING_LOW_WATER) {
-            size_t space = CD_RING_FRAMES - spu.cd_ring_count;
-            size_t write_pos = (spu.cd_ring_read + spu.cd_ring_count) & CD_RING_MASK;
-            size_t chunk = CD_RING_FRAMES - write_pos;
-            if (chunk > space)
-                chunk = space;
-            size_t got = Psyz_CdPullSamples(&spu.cd_ring[write_pos * 2], chunk);
-            spu.cd_ring_count += got;
-        }
-        int cd_left = 0, cd_right = 0;
-        if (spu.cd_ring_count > 0) {
-            cd_left = spu.cd_ring[spu.cd_ring_read * 2];
-            cd_right = spu.cd_ring[spu.cd_ring_read * 2 + 1];
-            spu.cd_ring_read = (spu.cd_ring_read + 1) & CD_RING_MASK;
-            spu.cd_ring_count--;
-        }
-        int left_sum = mute ? 0 : left[i], right_sum = mute ? 0 : right[i];
-        if (cd_on) {
-            left_sum += (cd_left * rxx->cd_vol.left) >> 15;
-            right_sum += (cd_right * rxx->cd_vol.right) >> 15;
-        }
-        out[i * 2] = clamp16((left_sum * main_l) >> 14);
-        out[i * 2 + 1] = clamp16((right_sum * main_r) >> 14);
-        write_capture(0, (short)cd_left);
-        write_capture(1, (short)cd_right);
-        write_capture(2, cap1[i]);
-        write_capture(3, cap3[i]);
-        unsigned prev_pos = spu.capture_pos;
-        spu.capture_pos = (prev_pos + 2) & 0x3FF;
-        if ((prev_pos ^ spu.capture_pos) & 0x200) {
-            rxx->spustat ^= 1u << 11;
-        }
+        out[i * 2] = clamp16((left[i] * main_l) >> 14);
+        out[i * 2 + 1] = clamp16((right[i] * main_r) >> 14);
+    }
+
+    capture_block(2, cap1, n);
+    capture_block(3, cap3, n);
+    /* (a block is a quarter of a buffer: one half's end at most) */
+    const unsigned prev_pos = spu.capture_pos;
+    spu.capture_pos = (prev_pos + 2 * n) & 0x3FF;
+    if ((prev_pos ^ spu.capture_pos) & 0x200) {
+        rxx->spustat ^= 1u << 11;
     }
 }
 
