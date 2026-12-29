@@ -1,15 +1,22 @@
+# (none of these is needed to build a firmware with psyz: they are left out of a
+# recursive clone. For psyz by itself: git submodule update --init --checkout)
 [submodule "nugget"]
 	path = nugget
 	url = https://github.com/pcsx-redux/nugget.git
+	update = none
 [submodule "decomp/tools/maspsx"]
 	path = decomp/tools/maspsx
 	url = https://github.com/mkst/maspsx.git
+	update = none
 [submodule "decomp/tools/asm-differ"]
 	path = decomp/tools/asm-differ
 	url = https://github.com/simonlindholm/asm-differ.git
+	update = none
 [submodule "external/SDL"]
 	path = external/SDL
 	url = https://github.com/libsdl-org/SDL.git
+	update = none
 [submodule "external/cimgui"]
 	path = external/cimgui
 	url = https://github.com/cimgui/cimgui.git
+	update = none
