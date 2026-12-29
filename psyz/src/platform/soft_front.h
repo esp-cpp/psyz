@@ -38,9 +38,14 @@ void Draw_FrontTexels(void* memory, int pages);
 int Draw_FrontPage(int tpage, u32 list, u32 frame);
 void Draw_FrontWritten(int x, int y, int w, int h);
 void Draw_PalettesWritten(int x, int y, int w, int h);
+void Draw_FrontMoreTexels(void* memory, int pages);
 void Draw_FrontForget(void);
 int Draw_FrontBegin(FrontList* q, u32* arena);
 int Draw_FrontRows(const FrontList* q, int y0, int y1, u32* arena, u32 arena_words);
-#define FRONT_PAGE 0x10000 /* bytes of a texture page, for Draw_FrontTexels */
+#ifdef FRONT_PACKED
+#define FRONT_PAGE 0x8000 /* bytes of a texture page, for Draw_FrontTexels */
+#else
+#define FRONT_PAGE 0x10000
+#endif
 
 #endif
