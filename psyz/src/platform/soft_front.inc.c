@@ -994,10 +994,12 @@ static inline __attribute__((always_inline)) void front_rgb_body(const Front* F,
 /* The loops for the ESP32-S3, which has 14 registers for one and waits 85 cycles
  * for each line of PSRAM that is not in its cache.
  *
- * u and v are in one register (8.8 each: a step is off by 1/256 of a texel at
- * most, for 32 pixels), and the light's colours in another (8.3, 8.3, 8.2). A step
- * is the exact one cut off toward 0, and a value that falls begins a last place
- * higher: so none leaves the range of its ends, nor runs into its neighbour.
+ * u and v are in one register (8.8 each), and the light's colours in another (8.3,
+ * 8.3, 8.2). A step is the exact one cut off toward 0, and a value that falls begins
+ * a last place higher: so none leaves the range of its ends, nor runs into its
+ * neighbour. What a step lacks adds up: after S3_PIECE pixels they are worked out
+ * anew. By then a texel's place is off by an eighth at most, and the light by 4 of
+ * 128, blue's by 8: up to two of 31 levels, and here and there the texel beside.
  *
  * A colour times its light needs 13 bits, and a palette's colours are 13 apart
  * (FrontPal.wide). So the palette's word as a whole times red's light has red in
@@ -1052,10 +1054,12 @@ static inline __attribute__((always_inline)) s32 front_cut(attr_t step, int bits
     "extui %[t1], %[t1], 7, 6\n extui %[t2], %[t2], 7, 6\n extui %[t3], %[t3], 1, 6\n movi.n %[t0], 31\n" \
     "minu %[t1], %[t1], %[t0]\n minu %[t2], %[t2], %[t0]\n minu %[t3], %[t3], %[t0]\n" \
     "slli %[t2], %[t2], 5\n slli %[t3], %[t3], 10\n or %[t1], %[t1], %[t2]\n or %[t1], %[t1], %[t3]\n"
-/* half of what is there and half of it (front_half; top: 0x7BDE) */
+/* half of what is there and half of it, with the top bit (front_half; top: that
+ * bit << 16 and 0x7BDE) */
+#define S3_HALF_TOP 0x80007BDEu
 #define FRONT_S3_HALF                                                          \
     "l16ui %[t2], %[d], 0\n and %[t3], %[t1], %[t2]\n xor %[t1], %[t1], %[t2]\n and %[t1], %[t1], %[top]\n" \
-    "srli %[t1], %[t1], 1\n add.n %[t1], %[t1], %[t3]\n"
+    "srli %[t1], %[t1], 1\n srli %[t2], %[top], 16\n add.n %[t1], %[t1], %[t3]\n or %[t1], %[t1], %[t2]\n"
 #define FRONT_S3_ALL(texel, lit, put, top_bit) /* forward; a pixel without a colour is passed over */ \
     __asm__ volatile("loopnez %[t3], 1f\n" texel FRONT_S3_WIDE "beqz.n %[t0], 2f\n" lit put top_bit \
                      "s16i %[t1], %[d], 0\n 2:\n add.n %[li], %[li], %[dli]\n addi.n %[d], %[d], 2\n 1:\n" \
@@ -1067,6 +1071,11 @@ static inline __attribute__((always_inline)) s32 front_cut(attr_t step, int bits
                      : [d] "+&r"(d), [uv] "+&r"(uv), [li] "+&r"(li), [drew] "+&r"(drew), [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "=&r"(t2), [t3] "+&r"(t3) \
                      : [page] "r"(page), [pal] "r"(wide), [duv] "r"(duv), [dli] "r"(dli), [top] "r"(top) : "memory")
 enum { S3_TOP, S3_SOME, S3_CLAMP };
+#define S3_PIECE 32 /* (runs with holes are in one of the words of `left` anyway) */
+/* of the run, which has n pixels, the next piece, and `run` what comes then: the rest of it, the next or 0 */
+#define FRONT_S3_NEXT(n)                                                       \
+    if (n > S3_PIECE) n = S3_PIECE, run += RUN(S3_PIECE, -S3_PIECE);           \
+    else run = r < end ? *r++ : 0;
 static inline __attribute__((always_inline)) void front_s3(const Front* F, const FrontTri* T, const u32* r, const u32* end, const int holes, const int what) {
     u16* const dst = F->dst;
     const u8* const page = T->page;
@@ -1078,12 +1087,14 @@ static inline __attribute__((always_inline)) void front_s3(const Front* F, const
     u32 duv = ((u32)front_cut(ux, 16) << 16) + (u32)front_cut(vx, 16);
     u32 dli = ((u32)front_cut(rx, 21) << 21) + ((u32)front_cut(gx, 21) << 10) + (u32)front_cut(bx, 22);
     if (holes) duv = 0u - duv, dli = 0u - dli;
+    u32 run = *r++;
     do {
-        const u32 run = *r++, at = RUN_AT(run), y = at >> 10;
+        const u32 at = RUN_AT(run), y = at >> 10;
         const attr_t u = T->u + at * ux + y * T->uy, v = T->v + at * vx + y * T->vy;
         const attr_t ri = T->r + at * rx + y * T->ry, gi = T->g + at * gx + y * T->gy, bi = T->b + at * bx + y * T->by;
         u32 uv = FRONT_S3_UV(u, v) + more, li = FRONT_S3_LIGHT(ri, gi, bi) + lmore, t0, t1, t2, t3 = (u32)RUN_N(run);
         u16* d = dst + at;
+        FRONT_S3_NEXT(t3)
         if (!holes) {
             if (what == S3_CLAMP) FRONT_S3_SOLID(FRONT_S3_LIT_CLAMP, FRONT_S3_PUT_BRIGHT, FRONT_S3_TOP);
             else if (what == S3_SOME) FRONT_S3_SOLID(FRONT_S3_LIT_SOME, FRONT_S3_PUT_SOME, FRONT_S3_SOME);
@@ -1097,7 +1108,7 @@ static inline __attribute__((always_inline)) void front_s3(const Front* F, const
         if (what == S3_SOME) FRONT_S3_HOLES(FRONT_S3_LIT_SOME, FRONT_S3_PUT_SOME, FRONT_S3_SOME);
         else FRONT_S3_HOLES(FRONT_S3_LIT, FRONT_S3_PUT, FRONT_S3_TOP);
         if (drew) front_drew(F, at, drew << (at & 31));
-    } while (r < end);
+    } while (run);
 }
 static FRONT_FAST __attribute__((noinline)) void front_s3_solid(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_s3(F, T, r, end, 0, S3_TOP); }
 static FRONT_FAST __attribute__((noinline)) void front_s3_some(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_s3(F, T, r, end, 0, S3_SOME); }
@@ -1110,19 +1121,21 @@ static inline __attribute__((always_inline)) void front_s3_more(const Front* F, 
     u16* const dst = F->dst;
     const u8* const page = T->page;
     const u32* const wide = eight ? ((const FrontPal8*)T->pal)->wide : ((const FrontPal*)T->pal)->wide;
-    const u32 top = half ? 0x7BDE : T->top;
+    const u32 top = half ? S3_HALF_TOP : T->top;
     const attr_t ux = T->ux, vx = T->vx, rx = T->rx, gx = T->gx, bx = T->bx;
     const u32 more = ((s32)ux < 0 ? 1u << 16 : 0) + ((s32)vx < 0 ? 1 : 0);
     const u32 lmore = ((s32)rx < 0 ? 1u << 21 : 0) + ((s32)gx < 0 ? 1u << 10 : 0) + ((s32)bx < 0 ? 1 : 0);
     u32 duv = ((u32)front_cut(ux, 16) << 16) + (u32)front_cut(vx, 16);
     u32 dli = ((u32)front_cut(rx, 21) << 21) + ((u32)front_cut(gx, 21) << 10) + (u32)front_cut(bx, 22);
     if (marks) duv = 0u - duv, dli = 0u - dli;
+    u32 run = *r++;
     do {
-        const u32 run = *r++, at = RUN_AT(run), y = at >> 10;
+        const u32 at = RUN_AT(run), y = at >> 10;
         const attr_t u = T->u + at * ux + y * T->uy, v = T->v + at * vx + y * T->vy;
         const attr_t ri = T->r + at * rx + y * T->ry, gi = T->g + at * gx + y * T->gy, bi = T->b + at * bx + y * T->by;
         u32 uv = FRONT_S3_UV(u, v) + more, li = FRONT_S3_LIGHT(ri, gi, bi) + lmore, t0, t1, t2, t3 = (u32)RUN_N(run);
         u16* d = dst + at;
+        FRONT_S3_NEXT(t3)
         if (!marks) {
             if (half) {
                 if (eight) {
@@ -1146,7 +1159,7 @@ static inline __attribute__((always_inline)) void front_s3_more(const Front* F, 
         else if (what == S3_SOME) FRONT_S3_BACK(FRONT_S3_TEXEL8, FRONT_S3_LIT_SOME, FRONT_S3_PUT_SOME, FRONT_S3_SOME);
         else FRONT_S3_BACK(FRONT_S3_TEXEL8, FRONT_S3_LIT, FRONT_S3_PUT, FRONT_S3_TOP);
         if (drew) front_drew(F, at, drew << (at & 31));
-    } while (r < end);
+    } while (run);
 }
 #define FRONT_S3_FN(name, ...) static FRONT_FAST __attribute__((noinline)) void name(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_s3_more(F, T, r, end, __VA_ARGS__); }
 FRONT_S3_FN(front_s3_8, 1, 0, 0, S3_TOP)
@@ -1170,11 +1183,13 @@ static inline __attribute__((always_inline)) void front_s3_plain(const Front* F,
     const u32 more = ((s32)ux < 0 ? 1u << 16 : 0) + ((s32)vx < 0 ? 1 : 0);
     u32 duv = ((u32)front_cut(ux, 16) << 16) + (u32)front_cut(vx, 16);
     if (holes) duv = 0u - duv;
+    u32 run = *r++;
     do {
-        const u32 run = *r++, at = RUN_AT(run), y = at >> 10;
+        const u32 at = RUN_AT(run), y = at >> 10;
         const attr_t u = T->u + at * ux + y * T->uy, v = T->v + at * vx + y * T->vy;
         u32 uv = FRONT_S3_UV(u, v) + more, t0, t1, t2 = (u32)RUN_N(run);
         u16* d = dst + at;
+        FRONT_S3_NEXT(t2)
         if (!holes) {
             __asm__ volatile("loopnez %[t2], 1f\n" FRONT_S3_TEXEL "addx2 %[t0], %[t0], %[pal]\n l16ui %[t0], %[t0], 0\n"
                              "s16i %[t0], %[d], 0\n addi.n %[d], %[d], 2\n 1:\n"
@@ -1190,7 +1205,7 @@ static inline __attribute__((always_inline)) void front_s3_plain(const Front* F,
                          : [d] "+&r"(d), [uv] "+&r"(uv), [drew] "+&r"(drew), [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "+&r"(t2)
                          : [page] "r"(page), [pal] "r"(pal), [duv] "r"(duv), [none] "r"(none) : "memory");
         if (drew) front_drew(F, at, drew << (at & 31));
-    } while (r < end);
+    } while (run);
 }
 static FRONT_FAST __attribute__((noinline)) void front_s3_flat(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_s3_plain(F, T, r, end, 0); }
 static FRONT_FAST __attribute__((noinline)) void front_s3_flat_holes(const Front* F, const FrontTri* T, const u32* r, const u32* end) { front_s3_plain(F, T, r, end, 1); }

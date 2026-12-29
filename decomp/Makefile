@@ -121,4 +121,4 @@ bin/cc1-psx-272:
 	rm -f bin/gcc-2.7.2-psx.tar.gz bin/cc1plus bin/cpp bin/g++ bin/gcc
 	mv bin/cc1 $@
 tools/maspsx/maspsx.py:
-	git submodule update tools/maspsx
+	git submodule update --init --checkout tools/maspsx

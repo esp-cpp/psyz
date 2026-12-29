@@ -1527,6 +1527,8 @@ static int front_state(u_long op) {
 static void front_put(int off, int y0, int y1, u32 look) {
     if (seg_cnt && (!seg_front || seg_cnt == SEG_MAX)) seg_flush();
     if (look != front_seen) {
+        /* (a clearing that waits is done before a texture page is copied from there) */
+        front_bg_near((int)(look >> 16 & 15) * 64, (int)(look >> 20 & 1) * 256, 64, 256);
         if (!Draw_FrontPage((int)(look >> 16), front_list, front_frame)) {
             seg_flush(); /* (all pages are this segment's) */
             Draw_FrontPage((int)(look >> 16), front_list, front_frame);
