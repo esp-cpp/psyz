@@ -60,6 +60,10 @@ static int queue_len = 0;
 int psyz_queue_canary_hi;
 #endif
 #define QUEUE_CAP 0x4000
+/* where the raster tasks have their stacks */
+#ifndef PSYZ_RASTER_STACK
+#define PSYZ_RASTER_STACK MALLOC_CAP_SPIRAM
+#endif
 #ifdef ESP_PLATFORM
 /* The rasterizer runs on the other core (see Psyz_GpuWorkerStart): the game
  * fills one queue while the worker executes the other. Everything below that
@@ -103,6 +107,7 @@ static unsigned exec_us_c[2];     /* wall time of each worker's last run */
 unsigned psyz_prof_exeq0_us;      /* the helper's time in bands, for the telemetry */
 int psyz_raster_split_row;        /* telemetry: the helper's share of the bands (%) */
 static int psyz_exec_queue(u_long* queue_buf, int queue_len, int y0, int y1);
+extern unsigned short* g_RawVram;
 static void psyz_launch(u_long* buf, int len, int workers);
 static void psyz_lead_exec(u_long* queue_buf, int queue_len);
 /* the drawing in bands: see psyz_lead_exec */
@@ -148,9 +153,17 @@ static void psyz_helper_loop(void);
 /* Segments front to back: a platform whose shell has soft_front.inc.c in it
  * defines PSYZ_SOFT_FRONT, and asks for it with Psyz_GpuFront. */
 #include "../platform/soft_front.h"
+#ifdef FRONT_PACKED
+#define FRONT_PAGES 0            /* (they are where there is room: front_pages_alloc) */
+#else
 #define FRONT_PAGES 22           /* MGS's textures are in pages 10 to 15 and 16 to 31 */
+#endif
+#ifndef FRONT_ARENA
 #define FRONT_ARENA (1u << 16)   /* words: the lead's */
+#endif
+#ifndef HELPER_ARENA
 #define HELPER_ARENA (1u << 14)  /* ... and the helper's, for a band at a time */
+#endif
 #define FRONT_MIN 16             /* fewer primitives are drawn in order ... */
 #define FRONT_MIN_PX 1000        /* ... but for large blended sprites (text over the picture) */
 /* A list goes over a piece several times: its opaque primitives, then its blended
@@ -175,8 +188,40 @@ static u32 front_list;           /* counts the segments */
 static volatile u32 front_frame; /* ... and the pictures (Psyz_GpuFrameMark) */
 static int front_now;            /* the bands being handed out are front_job's */
 static FrontList front_job;
-static uint32_t front_rest;      /* its bands that did not fit an arena */
-unsigned psyz_front_count, psyz_front_prims, psyz_front_rest;
+#define FRONT_UNIT 4             /* rows: a strip that does not fit an arena is halved down to these */
+static uint8_t front_rest[(FRONT_H + FRONT_UNIT - 1) / FRONT_UNIT]; /* such that did not even so */
+static uint32_t front_rests;     /* whether there are any */
+unsigned psyz_front_count, psyz_front_prims, psyz_front_rest, psyz_front_split;
+/* The game clears the draw area with a tile of its own before it sends a list.
+ * Most of it is drawn over: the tile waits for the list, and fills what that
+ * leaves (FrontList.fill). Whatever else looks at VRAM there, or writes to it,
+ * has it drawn first. */
+static struct {
+    int on;
+    SegBox a;
+    u16 colour;
+} front_bg;
+unsigned psyz_front_bg_folded, psyz_front_bg_drawn;
+static void front_bg_rows(const SegBox* a, int y0, int y1, u16 colour) {
+    const u32 two = colour | (u32)colour << 16;
+    for (int y = y0; y <= y1; y++) {
+        u16* d = g_RawVram + y * VRAM_W + a->x0;
+        int n = a->x1 - a->x0 + 1;
+        if ((uintptr_t)d & 2) *d++ = colour, n--;
+        for (; n >= 2; n -= 2, d += 2) *(u32*)d = two;
+        if (n) *d = colour;
+    }
+}
+/* (by the lead between lists, or by the game's thread while nothing is drawn) */
+static void front_bg_draw(void) {
+    if (!__atomic_exchange_n(&front_bg.on, 0, __ATOMIC_ACQ_REL)) return;
+    psyz_front_bg_drawn++;
+    front_bg_rows(&front_bg.a, front_bg.a.y0, front_bg.a.y1, front_bg.colour);
+}
+/* ... if it is where this is */
+static void front_bg_near(int x, int y, int w, int h) {
+    if (front_bg.on && x <= front_bg.a.x1 && x + w > front_bg.a.x0 && y <= front_bg.a.y1 && y + h > front_bg.a.y0) front_bg_draw();
+}
 /* something was copied to VRAM (nothing is being drawn) */
 static void front_written(int x, int y, int w, int h) {
     if (!front_on) return; /* (it forgets all when it is turned on) */
@@ -186,6 +231,7 @@ static void front_written(int x, int y, int w, int h) {
 #endif
 #ifdef PSYZ_BAND_CHECK
 static void psyz_band_check(u_long* buf, int len);
+static void psyz_band_check_free(void);
 #endif
 static void rec_append(const u_long* w, int n);
 #include <stdio.h>
@@ -599,6 +645,9 @@ static void psyz_replay_bench(void) {
 void Psyz_GpuSync(void) {
     Psyz_GpuExeque();
     psyz_wait_raster();
+#ifdef PSYZ_SOFT_FRONT
+    front_bg_draw(); /* (what comes now may read it, or write there) */
+#endif
 }
 
 /* DrawSync(1): is the GPU still busy? Never blocks -- the vblank tick asks
@@ -608,7 +657,11 @@ static int Psyz_GpuPoll(void) {
     if (queue_len > 0 && !raster_busy && !enqueue_in_progress) {
         Psyz_GpuExeque();
     }
-    return raster_busy ? 1 : 0;
+    if (raster_busy) return 1;
+#ifdef PSYZ_SOFT_FRONT
+    front_bg_draw(); /* (a picture of nothing but a clearing is about to be shown) */
+#endif
+    return 0;
 }
 
 static void psyz_raster_task(void* arg) {
@@ -630,6 +683,7 @@ static void psyz_raster_task(void* arg) {
         } else {
 #ifdef PSYZ_SOFT_FRONT
             front_stale = 1;
+            front_bg_draw();
 #endif
             psyz_exec_queue(exec_buf, exec_len, 0, VRAM_H - 1);
         }
@@ -644,6 +698,33 @@ static void psyz_raster_task(void* arg) {
  * Asked for before Psyz_GpuWorkerStart, that takes the memory (1.8 MB of PSRAM
  * and 10 KB of internal RAM); after it, it can be turned off and on. */
 void Psyz_GpuFront(int on) { front_want = on; }
+#ifdef FRONT_PACKED
+/* The pages' copies, where there is room: MGS's textures are in pages 10 to 31.
+ * What the platform has to spare first, then the heap, which keeps some. */
+#ifndef FRONT_WANT
+#define FRONT_WANT 22
+#endif
+#ifndef FRONT_HEAP_REST
+#define FRONT_HEAP_REST (96 * 1024)
+#endif
+static u_char *front_spare, *front_heap[FRONT_WANT];
+static int front_spare_pages, front_heap_pages;
+void Psyz_GpuFrontSpare(void* p, size_t bytes) {
+    const size_t skip = -(uintptr_t)p & 63;
+    front_spare = p && bytes > skip + FRONT_PAGE ? (u_char*)p + skip : NULL;
+    front_spare_pages = front_spare ? (int)((bytes - skip) / FRONT_PAGE) : 0;
+    if (front_spare_pages > FRONT_WANT) front_spare_pages = FRONT_WANT;
+}
+static void front_pages_alloc(void) {
+    while (front_spare_pages + front_heap_pages < FRONT_WANT && heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > FRONT_HEAP_REST + FRONT_PAGE) {
+        u_char* const p = heap_caps_aligned_alloc(64, FRONT_PAGE, MALLOC_CAP_SPIRAM);
+        if (!p) break;
+        front_heap[front_heap_pages++] = p;
+    }
+    printf("[gpu] copies of texture pages: %d spare, %d from the heap (%u KB left)\n", front_spare_pages, front_heap_pages,
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
+}
+#endif
 /* what is in front_mem: nothing is known of VRAM then */
 static void front_bind(void) {
     front_stale = 1;
@@ -651,9 +732,19 @@ static void front_bind(void) {
     front_arena = (u32*)(front_mem + FRONT_PAGES * FRONT_PAGE);
     front_prim = (FrontPrim*)(front_arena + FRONT_ARENA + HELPER_ARENA);
     Draw_FrontTexels(front_mem, FRONT_PAGES);
+#ifdef FRONT_PACKED
+    if (front_spare) Draw_FrontMoreTexels(front_spare, front_spare_pages);
+    for (int i = 0; i < front_heap_pages; i++) Draw_FrontMoreTexels(front_heap[i], 1);
+#endif
 }
 static void front_free(void) {
     Draw_FrontFree();
+#ifdef FRONT_PACKED
+    while (front_heap_pages) heap_caps_free(front_heap[--front_heap_pages]);
+    front_spare = NULL;
+    front_spare_pages = 0;
+    Draw_FrontTexels(NULL, 0);
+#endif
     heap_caps_free(front_mem);
     front_mem = NULL;
     front_on = 0;
@@ -668,6 +759,14 @@ static void front_alloc(void) {
         front_free();
         return;
     }
+#ifdef FRONT_PACKED
+    front_pages_alloc();
+    if (front_spare_pages + front_heap_pages < 4) { /* (a picture would come and go) */
+        printf("[gpu] no memory for textures front to back\n");
+        front_free();
+        return;
+    }
+#endif
     front_bind();
     memset(front_arena, 0, arenas);
 }
@@ -691,7 +790,7 @@ void Psyz_GpuWorkerStart(void) {
 #endif
     if (xTaskCreatePinnedToCoreWithCaps(psyz_raster_task, "psyz_raster", 8192,
                                         (void*)1, 4, &raster_task, 1,
-                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+                                        PSYZ_RASTER_STACK) != pdPASS) {
         raster_task = NULL;
         printf("[gpu] no raster worker: drawing stays on the game core\n");
         return;
@@ -705,7 +804,7 @@ void Psyz_GpuWorkerStart(void) {
     if (!seg_ent ||
         xTaskCreatePinnedToCoreWithCaps(psyz_raster_task, "psyz_raster0", 8192,
                                         (void*)0, HELPER_PRIO, &raster_task0, 0,
-                                        MALLOC_CAP_SPIRAM) != pdPASS) {
+                                        PSYZ_RASTER_STACK) != pdPASS) {
         raster_task0 = NULL;
         printf("[gpu] no second raster worker: core 1 draws everything\n");
     }
@@ -778,6 +877,9 @@ void Psyz_GpuWorkerStop(void) {
 #ifdef PSYZ_SOFT_FRONT
     front_free();
 #endif
+#ifdef PSYZ_BAND_CHECK
+    psyz_band_check_free();
+#endif
     /* the cart's statics are reset for the next launch, so everything this
      * run took from the heap goes back now: the frame recorder's buffers
      * and the rasterizer's caches and shadows */
@@ -799,6 +901,9 @@ void Draw_SetBand(int y0, int y1);
 #ifdef ESP_PLATFORM
 /* the per-primitive diagnostics (on the worker that parses the batch) */
 static void prim_census(const u_long* q, int code, int core) {
+#ifdef PSYZ_NO_CENSUS
+    return;
+#endif
                 {
                     /* census of what actually reaches the rasterizer, and
                      * the screen coords of the first few polys */
@@ -1211,12 +1316,26 @@ static void seg_run(uint32_t bits, int y0, int y1) {
     }
 }
 #ifdef PSYZ_SOFT_FRONT
+/* rows y0 .. y1 - 1 of front_job. What is blended in them has to fit the arena:
+ * else in halves (many layers of water and spray: a quarter of the time that
+ * drawing them in order takes). */
+static void front_rows(int y0, int y1, int helper) {
+    if (y0 >= y1 || Draw_FrontRows(&front_job, y0, y1, front_arena + (helper ? FRONT_ARENA : 0),
+                                   helper ? HELPER_ARENA : FRONT_ARENA))
+        return;
+    if (y1 - y0 <= FRONT_UNIT) {
+        front_rest[y0 / FRONT_UNIT] = 1; /* (no other core has these) */
+        __atomic_store_n(&front_rests, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_add(&psyz_front_split, 1, __ATOMIC_RELAXED);
+    const int half = y0 + (((y1 - y0 + 1) / 2 + FRONT_UNIT - 1) & -FRONT_UNIT);
+    front_rows(y0, half, helper);
+    front_rows(half, y1, helper);
+}
 /* bands lo .. hi - 1 of front_job */
 static void front_bands(int lo, int hi, int helper) {
-    const int y1 = hi * FRONT_BAND < front_job.h ? hi * FRONT_BAND : front_job.h;
-    if (!Draw_FrontRows(&front_job, lo * FRONT_BAND, y1, front_arena + (helper ? FRONT_ARENA : 0),
-                        helper ? HELPER_ARENA : FRONT_ARENA))
-        __atomic_fetch_or(&front_rest, (1u << hi) - (1u << lo), __ATOMIC_RELAXED);
+    front_rows(lo * FRONT_BAND, hi * FRONT_BAND < front_job.h ? hi * FRONT_BAND : front_job.h, helper);
 }
 #endif
 /* seg_list[lo..hi) in one pass: a triangle crossing their bands is set up
@@ -1291,14 +1410,35 @@ static void seg_share(int nb) {
     psyz_prof_dual_batches++;
 }
 #ifdef PSYZ_SOFT_FRONT
+/* the segment is nothing but a clearing of the draw area: kept for the next */
+static int front_bg_take(void) {
+    if (!seg_front || seg_prims != 1) return 0;
+    const u_long* const w = seg_buf + front_prim[0].at;
+    if (w[0] >> 24 != 0x60) return 0;
+    const int x = ((int)(w[1] << 21) >> 21) + ((int)(seg_s0.e5 << 21) >> 21), y = ((int)(w[1] << 5) >> 21) + ((int)(seg_s0.e5 << 10) >> 21);
+    if (x > seg_s0.ax0 || y > seg_s0.ay0 || x + (int)(w[2] & 0x3FF) <= seg_s0.ax1 || y + (int)(w[2] >> 16 & 0x1FF) <= seg_s0.ay1) return 0;
+    front_bg_draw(); /* (one before, elsewhere) */
+    front_bg.a = (SegBox){seg_s0.ax0, seg_s0.ay0, seg_s0.ax1, seg_s0.ay1};
+    front_bg.colour = (u16)((w[0] >> 3 & 31) | (w[0] >> 11 & 31) << 5 | (w[0] >> 19 & 31) << 10 | (seg_s0.e6 & 1 ? 0x8000 : 0));
+    front_bg.on = 1;
+    return 1;
+}
 /* the segment front to back; 0: it is to be drawn in order */
 static int front_draw(void) {
     if (!seg_front || (seg_prims < FRONT_MIN && front_px < FRONT_MIN_PX)) return 0;
     seg_ds_apply(&seg_s0);
     FrontList q = {(const u32*)seg_buf, QUEUE_CAP - 1, front_prim, seg_prims};
     if (!Draw_FrontBegin(&q, front_arena)) return 0;
+    const SegBox* const a = &front_bg.a;
+    q.fill = front_bg.on && a->x0 == seg_s0.ax0 && a->y0 == seg_s0.ay0 && a->x1 == seg_s0.ax1 && a->y1 == seg_s0.ay1;
+    if (q.fill) {
+        q.colour = front_bg.colour;
+        front_bg.on = 0;
+        psyz_front_bg_folded++;
+    } else {
+        front_bg_draw();
+    }
     front_job = q;
-    front_rest = 0;
     front_now = 1;
     const int nb = (q.h + FRONT_BAND - 1) / FRONT_BAND;
     for (int b = 0; b < nb; b++) seg_list[b] = (uint8_t)b;
@@ -1306,12 +1446,15 @@ static int front_draw(void) {
     front_now = 0;
     psyz_front_count++;
     psyz_front_prims += (unsigned)seg_prims;
-    for (int b = 0; front_rest >> b; b++) { /* (an arena was full: these rows in order) */
-        if (!(front_rest >> b & 1)) continue;
-        const int y = seg_s0.ay0 + b * FRONT_BAND;
-        seg_run(~0u, y, y + FRONT_BAND - 1);
+    for (int b = 0; front_rests && b < (int)sizeof front_rest; b++) { /* (an arena was full: these rows in order) */
+        if (!front_rest[b]) continue;
+        front_rest[b] = 0;
+        const int y = seg_s0.ay0 + b * FRONT_UNIT, e = y + FRONT_UNIT - 1 < seg_s0.ay1 ? y + FRONT_UNIT - 1 : seg_s0.ay1;
+        if (q.fill) front_bg_rows(a, y, e, q.colour);
+        seg_run(~0u, y, e);
         psyz_front_rest++;
     }
+    front_rests = 0;
     return 1;
 }
 #endif
@@ -1321,12 +1464,14 @@ static int front_draw(void) {
 static void seg_flush(void) {
     if (!seg_cnt) return;
     const uint32_t mask = seg_mask;
+    int done = 0;
 #ifdef PSYZ_SOFT_FRONT
-    if (front_draw()) {
-        /* (all of it) */
-    } else
+    done = front_bg_take() || front_draw();
+    if (!done) front_bg_draw(); /* (first, as sent) */
 #endif
-    if (mask && (seg_prims < SEG_SOLO || !(mask & (mask - 1)) || !raster_task0)) {
+    if (done) {
+        /* (all of it) */
+    } else if (mask && (seg_prims < SEG_SOLO || !(mask & (mask - 1)) || !raster_task0)) {
         seg_run(~0u, 0, VRAM_H - 1);
         psyz_prof_single_batches++;
     } else if (mask) {
@@ -1382,6 +1527,8 @@ static int front_state(u_long op) {
 static void front_put(int off, int y0, int y1, u32 look) {
     if (seg_cnt && (!seg_front || seg_cnt == SEG_MAX)) seg_flush();
     if (look != front_seen) {
+        /* (a clearing that waits is done before a texture page is copied from there) */
+        front_bg_near((int)(look >> 16 & 15) * 64, (int)(look >> 20 & 1) * 256, 64, 256);
         if (!Draw_FrontPage((int)(look >> 16), front_list, front_frame)) {
             seg_flush(); /* (all pages are this segment's) */
             Draw_FrontPage((int)(look >> 16), front_list, front_frame);
@@ -1412,6 +1559,8 @@ static int front_add(int off, int n, const SegBox* wr, const SegBox* tx, const S
     /* (those front_slow would draw are faster in order: 15 bits a texel, or mode 3) */
     if (c >= 0x60 && (c & 6) == 6 && (ext_tpage >> 7 & 3) < 2 && (ext_tpage >> 5 & 3) < 3)
         front_px += (wr->x1 - wr->x0 + 1) * (wr->y1 - wr->y0 + 1);
+    else if (c < 0x40 && (c & 6) == 2) /* (a fade, over all of the picture) */
+        front_px += (wr->x1 - wr->x0 + 1) * (wr->y1 - wr->y0 + 1) / 2;
     return 1;
 }
 /* The same for a textured polygon, as nearly all are, without seg_extent: it is
@@ -1434,6 +1583,17 @@ static int front_poly(int off, int c) {
         const int y = (int)(w[i] << 5);
         if (y < y0) y0 = y;
         if (y > y1) y1 = y;
+    }
+    /* (one that is large, and see-through, is worth it by itself: a title's) */
+    if (c & 2 && front_px < FRONT_MIN_PX && (look >> 23 & 3) < 2 && (look >> 21 & 3) < 3) {
+        int x0 = (int)(w[1] << 21), x1 = x0;
+        for (int k = c & 8 ? 3 : 2, i = 1 + step; k; k--, i += step) {
+            const int x = (int)(w[i] << 21);
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+        }
+        const int wide = (x1 >> 21) - (x0 >> 21), high = (y1 >> 21) - (y0 >> 21);
+        front_px += (wide < ds.ax1 - ds.ax0 ? wide : ds.ax1 - ds.ax0) * (high < ds.ay1 - ds.ay0 ? high : ds.ay1 - ds.ay0) / 2;
     }
     y0 = (y0 >> 21) + front_oy;
     y1 = (y1 >> 21) + front_oy;
@@ -1610,6 +1770,10 @@ static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
             rect.h = (short)((queue_buf[i + 3] >> 16) & 0x3FF);
             x = queue_buf[i + 2] & 0x3FF;
             y = (queue_buf[i + 2] >> 16) & 0x1FF;
+#ifdef PSYZ_SOFT_FRONT
+            front_bg_near(rect.x, rect.y, rect.w, rect.h);
+            front_bg_near((int)x, (int)y, rect.w, rect.h);
+#endif
             Draw_MoveImage(&rect, x, y);
 #ifdef PSYZ_SOFT_FRONT
             front_written((int)x, (int)y, rect.w, rect.h);
@@ -1627,6 +1791,9 @@ static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
             wrect.h = (short)((queue_buf[i + 2] >> 16) & 0x3FF);
             words = ((u32)wrect.w * (u32)wrect.h + 1) / 2;
             if (wrect.w > 0 && wrect.h > 0 && i + 2 + (int)words < queue_len) {
+#ifdef PSYZ_SOFT_FRONT
+                front_bg_near(wrect.x, wrect.y, wrect.w, wrect.h);
+#endif
                 Draw_LoadImage(&wrect, (u_long*)&queue_buf[i + 3]);
 #ifdef PSYZ_SOFT_FRONT
                 front_written(wrect.x, wrect.y, wrect.w, wrect.h);
@@ -1637,6 +1804,9 @@ static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
         }
         case 0xC0: /* read image */
             seg_flush();
+#ifdef PSYZ_SOFT_FRONT
+            front_bg_draw();
+#endif
             GPU_read_image();
             break;
         case 0xE1:
@@ -1694,6 +1864,12 @@ static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
                    "helper %u / lead %u bands, the lead waited %u ms\n",
                    psyz_seg_count, psyz_seg_hazards, psyz_seg_self, psyz_seg_bands[0],
                    psyz_seg_bands[1], (unsigned)(psyz_seg_wait_us / 1000));
+#ifdef PSYZ_SOFT_FRONT
+            extern unsigned psyz_front_unpacks, psyz_front_evicts;
+            printf("[gpu] front to back: picture %u, %u lists, %u strips halved for want of room, %u of 4 rows in order, clearings folded %u drawn %u, "
+                   "texture blocks copied %u, pages put out %u\n", front_frame, psyz_front_count, psyz_front_split, psyz_front_rest,
+                   psyz_front_bg_folded, psyz_front_bg_drawn, psyz_front_unpacks, psyz_front_evicts);
+#endif
         }
     }
 }
@@ -1704,6 +1880,11 @@ static void psyz_lead_exec(u_long* queue_buf, int queue_len) {
  * the whole of VRAM */
 static u16 *chk_pre, *chk_one;
 static unsigned chk_batches, chk_bad;
+static void psyz_band_check_free(void) {
+    free(chk_pre);
+    free(chk_one);
+    chk_pre = chk_one = NULL;
+}
 static void psyz_band_check(u_long* buf, int len) {
     extern unsigned short* g_RawVram;
     void Draw_FlushCaches(void);
@@ -1723,6 +1904,10 @@ static void psyz_band_check(u_long* buf, int len) {
         return;
     }
     memcpy(chk_pre, g_RawVram, bytes);
+#ifdef PSYZ_SOFT_FRONT
+    /* (a clearing that waits for its list: the reference has it drawn) */
+    if (front_bg.on) front_bg_rows(&front_bg.a, front_bg.a.y0, front_bg.a.y1, front_bg.colour);
+#endif
     const SegState ds0 = ds;
     seg_ds_apply(&ds); /* (the lead only does with its next segment) */
     psyz_exec_queue(buf, len, 0, VRAM_H - 1);
@@ -1734,7 +1919,13 @@ static void psyz_band_check(u_long* buf, int len) {
     psyz_lead_exec(buf, len);
     unsigned diff = 0, fx = 0, fy = 0;
     for (unsigned k = 0; k < VRAM_W * VRAM_H; k++) {
-        if (g_RawVram[k] != chk_one[k]) {
+        u16 got = g_RawVram[k];
+#ifdef PSYZ_SOFT_FRONT
+        if (front_bg.on && (int)(k % VRAM_W) >= front_bg.a.x0 && (int)(k % VRAM_W) <= front_bg.a.x1 &&
+            (int)(k / VRAM_W) >= front_bg.a.y0 && (int)(k / VRAM_W) <= front_bg.a.y1)
+            got = front_bg.colour;
+#endif
+        if (got != chk_one[k]) {
             if (!diff) fx = k % VRAM_W, fy = k / VRAM_W;
             diff++;
         }
@@ -1749,6 +1940,7 @@ static void psyz_band_check(u_long* buf, int len) {
         Draw_FlushCaches();
 #ifdef PSYZ_SOFT_FRONT
         front_stale = 1;
+        front_bg.on = 0;
 #endif
     }
     if (chk_batches % 300 == 0)

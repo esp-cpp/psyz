@@ -6,7 +6,7 @@ This project allows to better understand the PSY-Q SDK internals better and to p
 
 ## Set-up
 
-1. Be sure to clone this repo with `git clone PATH --recurse-submodules` or run `git submodule update --init --recursive` if you cloned it already.
+1. Be sure to clone this repo and run `git submodule update --init --recursive --checkout` in it (a clone with `--recurse-submodules` leaves these out: a firmware that uses psyz has no need of them).
 1. In the root directory run `make psyq_libs psyq_incs -j` to download and install PSY-Q in `../nugget/psyq/`.
 1. Run `make -j` to verify the decompiled PSY-Q SDK code matches the original binaries.
 
