@@ -830,6 +830,12 @@ void Psyz_GpuSnapshotSetup(void) {
     Mgs_SnapshotPreserve(&front_want, sizeof front_want);
     Mgs_SnapshotPreserve(&front_mem, sizeof front_mem);
     Mgs_SnapshotPreserve(Draw_FrontSlot(), sizeof(void*));
+#ifdef FRONT_PACKED
+    Mgs_SnapshotPreserve(&front_spare, sizeof front_spare);
+    Mgs_SnapshotPreserve(front_heap, sizeof front_heap);
+    Mgs_SnapshotPreserve(&front_spare_pages, sizeof front_spare_pages);
+    Mgs_SnapshotPreserve(&front_heap_pages, sizeof front_heap_pages);
+#endif
 #endif
     {
         void** Draw_TiledSlot(void);
